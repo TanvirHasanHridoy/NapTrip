@@ -415,18 +415,20 @@ export default function App() {
               title={(tripState.destination || selectedStation)!.name}
               description={(tripState.destination || selectedStation)!.category === 'transit' ? 'Destination Stop' : 'Target Destination'}
             >
-              <View style={styles.markerContainer}>
-                <Ionicons
-                  name={
-                    (tripState.destination || selectedStation)!.category === 'transit'
-                      ? 'train'
-                      : (tripState.destination || selectedStation)!.category === 'address'
-                        ? 'location'
-                        : 'pin'
-                  }
-                  size={20}
-                  color={Theme.colors.glowCyan}
-                />
+              <View style={styles.markerWrapper}>
+                <View style={styles.markerContainer}>
+                  <Ionicons
+                    name={
+                      (tripState.destination || selectedStation)!.category === 'transit'
+                        ? 'train'
+                        : (tripState.destination || selectedStation)!.category === 'address'
+                          ? 'location'
+                          : 'pin'
+                    }
+                    size={20}
+                    color={Theme.colors.glowCyan}
+                  />
+                </View>
               </View>
             </Marker>
 
@@ -940,6 +942,11 @@ const styles = StyleSheet.create({
   },
   map: {
     flex: 1,
+  },
+  markerWrapper: {
+    padding: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   markerContainer: {
     backgroundColor: Theme.colors.background,
