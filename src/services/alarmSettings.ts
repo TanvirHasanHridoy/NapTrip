@@ -29,13 +29,13 @@ export const RINGTONE_OPTIONS: RingtoneOption[] = [
     id: 'digital',
     label: 'Digital Alert',
     emoji: '📳',
-    source: { uri: 'https://www.soundjay.com/button/sounds/beep-07.mp3' },
+    source: require('../../assets/alarm_digital.mp3'),
   },
   {
     id: 'gentle',
     label: 'Gentle Chime',
     emoji: '🎵',
-    source: { uri: 'https://www.soundjay.com/button/sounds/button-4.mp3' },
+    source: require('../../assets/alarm_gentle.mp3'),
   },
 ];
 

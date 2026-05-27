@@ -125,6 +125,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
           pagingEnabled
           showsHorizontalScrollIndicator={false}
           scrollEnabled={false}
+          style={styles.flatList}
           onScroll={Animated.event(
             [{ nativeEvent: { contentOffset: { x: scrollX } } }],
             { useNativeDriver: false }
@@ -208,6 +209,9 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Theme.colors.background,
     paddingTop: Platform.OS === 'ios' ? 60 : 40,
+  },
+  flatList: {
+    flex: 1,
   },
   skipBtn: {
     position: 'absolute',

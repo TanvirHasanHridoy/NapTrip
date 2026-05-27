@@ -23,6 +23,8 @@ export interface TripState {
   isTripRunning: boolean;
   isAlarmTriggered: boolean;
   isSnoozed: boolean;
+  isGpsSignalWeak: boolean;
+  lastLocationUpdateTime: number | null;
 }
 
 export type TripStateListener = (state: TripState) => void;
@@ -42,6 +44,8 @@ class AlarmEngineSingleton {
     isTripRunning: false,
     isAlarmTriggered: false,
     isSnoozed: false,
+    isGpsSignalWeak: false,
+    lastLocationUpdateTime: null,
   };
 
   private listeners: Set<TripStateListener> = new Set();
@@ -49,6 +53,7 @@ class AlarmEngineSingleton {
   private delayPollInterval: any = null;
   private snoozeTimer: any = null;
   private escalationInterval: any = null;
+  private gpsCheckInterval: any = null;
   private isAudioConfigured = false;
 
   constructor() {
@@ -184,6 +189,8 @@ class AlarmEngineSingleton {
       isTripRunning: true,
       isAlarmTriggered: false,
       isSnoozed: false,
+      isGpsSignalWeak: false,
+      lastLocationUpdateTime: Date.now(),
     };
     this.notify();
 
@@ -206,6 +213,7 @@ class AlarmEngineSingleton {
 
     // Start Real-Time Delay Polling loop (every 5 minutes)
     this.startDelayMonitoring();
+    this.startGpsMonitor();
 
     // Fetch initial location immediately to calculate distance and prevent "Calculating..." UI freeze
     (async () => {
@@ -262,6 +270,10 @@ class AlarmEngineSingleton {
       clearTimeout(this.snoozeTimer);
       this.snoozeTimer = null;
     }
+    if (this.gpsCheckInterval) {
+      clearInterval(this.gpsCheckInterval);
+      this.gpsCheckInterval = null;
+    }
   }
 
   /**
@@ -287,6 +299,8 @@ class AlarmEngineSingleton {
 
     this.state.distanceToDestinationMeters = roundedDistance;
     this.state.currentCoords = { latitude, longitude };
+    this.state.isGpsSignalWeak = false;
+    this.state.lastLocationUpdateTime = Date.now();
 
     // Update speed (m/s) — clamp negatives from GPS to null
     if (speedMps !== undefined && speedMps !== null && speedMps >= 0) {
@@ -446,6 +460,29 @@ class AlarmEngineSingleton {
     }, 5 * 60 * 1000);
   }
 
+  private startGpsMonitor() {
+    if (this.gpsCheckInterval) clearInterval(this.gpsCheckInterval);
+    this.state.isGpsSignalWeak = false;
+    this.state.lastLocationUpdateTime = Date.now();
+
+    this.gpsCheckInterval = setInterval(() => {
+      if (!this.state.isTripRunning) {
+        clearInterval(this.gpsCheckInterval);
+        this.gpsCheckInterval = null;
+        return;
+      }
+
+      const lastUpdate = this.state.lastLocationUpdateTime;
+      if (lastUpdate && Date.now() - lastUpdate > 30000) {
+        if (!this.state.isGpsSignalWeak) {
+          this.state.isGpsSignalWeak = true;
+          this.notify();
+          console.warn('[AlarmEngine] ⚠️ GPS signal lost for more than 30s. Displaying weak signal warning and enabling schedule fallback.');
+        }
+      }
+    }, 5000);
+  }
+
   private async checkDBDelays() {
     if (!this.state.isTripRunning || !this.state.destination) return;
 
@@ -473,11 +510,18 @@ class AlarmEngineSingleton {
       // HYBRID FALLBACK CHECK
       // If we are within 3 minutes of scheduled real-time arrival, and GPS hasn't triggered yet, wake them up!
       // ONLY trigger this backup if we are within 10 km of the station (so we don't trigger when 100 km away!)
+      // ALSO trigger if we are in a tunnel (GPS signal weak) and reach estimated arrival time, regardless of distance.
       const timeRemainingMs = actualTime.getTime() - Date.now();
-      const isCloseEnough = this.state.distanceToDestinationMeters !== null && this.state.distanceToDestinationMeters <= 10000;
+      const isCloseEnough = 
+        (this.state.distanceToDestinationMeters !== null && this.state.distanceToDestinationMeters <= 10000) ||
+        this.state.isGpsSignalWeak;
 
       if (timeRemainingMs <= 3 * 60 * 1000 && isCloseEnough && !this.state.isAlarmTriggered && !this.state.isSnoozed) {
-        this.triggerAlarm('Backup Hybrid Arrival Timer Expired');
+        this.triggerAlarm(
+          this.state.isGpsSignalWeak 
+            ? 'Backup GPS Offline Tunnel Timer Expired' 
+            : 'Backup Hybrid Arrival Timer Expired'
+        );
       }
     }
   }

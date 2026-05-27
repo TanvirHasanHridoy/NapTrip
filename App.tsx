@@ -37,6 +37,10 @@ export default function App() {
   const [loadingArrivals, setLoadingArrivals] = useState(false);
   const [selectedArrival, setSelectedArrival] = useState<DBArrival | null>(null);
 
+  // Interactive map pin-drop and POI click states
+  const [tempMapPin, setTempMapPin] = useState<DBStation | null>(null);
+  const [resolvingMapPin, setResolvingMapPin] = useState(false);
+
   // Settings and Modals
   const [showSettings, setShowSettings] = useState(false);
   const [wakeUpRadius, setWakeUpRadius] = useState(2000); // in meters
@@ -122,8 +126,10 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // 2. Fetch User location for initial map centering
+  // 2. Fetch User location for initial map centering and updates (leak-free)
   useEffect(() => {
+    let watcher: Location.LocationSubscription | null = null;
+
     (async () => {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status !== 'granted') return;
@@ -134,7 +140,7 @@ export default function App() {
       setCurrentLocation(loc);
 
       // Simple periodic foreground location updates for map tracking
-      const watcher = await Location.watchPositionAsync(
+      watcher = await Location.watchPositionAsync(
         {
           accuracy: Location.Accuracy.High,
           distanceInterval: 10,
@@ -151,11 +157,13 @@ export default function App() {
           }
         }
       );
-
-      return () => {
-        watcher.remove();
-      };
     })();
+
+    return () => {
+      if (watcher) {
+        watcher.remove();
+      }
+    };
   }, []);
 
   // 3. Fetch live arrivals once a station is selected
@@ -327,6 +335,77 @@ export default function App() {
         }}
         customMapStyle={DARK_MAP_STYLE}
         showsUserLocation
+        onLongPress={async (e) => {
+          if (tripState.isTripRunning) return; // Disable long-press when a trip is active
+          const coords = e.nativeEvent.coordinate;
+          
+          // Set immediately to a generic dropped pin as a placeholder while geocoding
+          const placeholderPin: DBStation = {
+            id: `temp_${coords.latitude.toFixed(6)}_${coords.longitude.toFixed(6)}`,
+            name: 'Resolving address...',
+            location: coords,
+            category: 'poi',
+            subAddress: `${coords.latitude.toFixed(6)}, ${coords.longitude.toFixed(6)}`,
+          };
+          setTempMapPin(placeholderPin);
+          setResolvingMapPin(true);
+          setSelectedStation(null); // Clear selected if they drop a new pin
+          
+          try {
+            const station = await dbApi.reverseGeocode(coords.latitude, coords.longitude);
+            if (station) {
+              setTempMapPin(station);
+            }
+          } catch (err) {
+            console.warn('Map long-press geocoding failed:', err);
+            setTempMapPin({
+              ...placeholderPin,
+              name: 'Dropped Pin',
+            });
+          } finally {
+            setResolvingMapPin(false);
+          }
+        }}
+        onPoiClick={async (e) => {
+          if (tripState.isTripRunning) return; // Disable POI click when active
+          const poi = e.nativeEvent;
+          
+          const placeholderPin: DBStation = {
+            id: poi.placeId || `poi_${poi.coordinate.latitude.toFixed(6)}_${poi.coordinate.longitude.toFixed(6)}`,
+            name: poi.name || 'Resolving landmark...',
+            location: poi.coordinate,
+            category: 'poi',
+            subAddress: 'Resolving address details...',
+          };
+          setTempMapPin(placeholderPin);
+          setResolvingMapPin(true);
+          setSelectedStation(null);
+          
+          try {
+            const station = await dbApi.reverseGeocode(poi.coordinate.latitude, poi.coordinate.longitude);
+            if (station) {
+              setTempMapPin({
+                ...station,
+                name: poi.name || station.name, // Keep the official POI name
+              });
+            }
+          } catch (err) {
+            console.warn('POI geocoding failed:', err);
+            setTempMapPin({
+              ...placeholderPin,
+              name: poi.name || 'Selected Landmark',
+              subAddress: `${poi.coordinate.latitude.toFixed(6)}, ${poi.coordinate.longitude.toFixed(6)}`,
+            });
+          } finally {
+            setResolvingMapPin(false);
+          }
+        }}
+        onPress={() => {
+          // Tap empty map space to dismiss temp pin (if not actively geocoding)
+          if (!resolvingMapPin && tempMapPin) {
+            setTempMapPin(null);
+          }
+        }}
       >
         {/* Destination Station Marker */}
         {(tripState.destination || selectedStation) && (
@@ -334,10 +413,20 @@ export default function App() {
             <Marker
               coordinate={(tripState.destination || selectedStation)!.location}
               title={(tripState.destination || selectedStation)!.name}
-              description="Destination Station"
+              description={(tripState.destination || selectedStation)!.category === 'transit' ? 'Destination Stop' : 'Target Destination'}
             >
               <View style={styles.markerContainer}>
-                <Ionicons name="train" size={20} color={Theme.colors.glowCyan} />
+                <Ionicons
+                  name={
+                    (tripState.destination || selectedStation)!.category === 'transit'
+                      ? 'train'
+                      : (tripState.destination || selectedStation)!.category === 'address'
+                        ? 'location'
+                        : 'pin'
+                  }
+                  size={20}
+                  color={Theme.colors.glowCyan}
+                />
               </View>
             </Marker>
 
@@ -350,6 +439,19 @@ export default function App() {
               strokeWidth={1.5}
             />
           </>
+        )}
+
+        {/* Temporary Target Marker (glowing, pulsing dropped pin) */}
+        {tempMapPin && (
+          <Marker
+            coordinate={tempMapPin.location}
+            anchor={{ x: 0.5, y: 0.5 }}
+          >
+            <View style={styles.targetMarkerContainer}>
+              <View style={styles.targetMarkerPulse} />
+              <View style={styles.targetMarkerDot} />
+            </View>
+          </Marker>
         )}
 
         {/* Route Polyline: dashed line from user → destination (active trip only) */}
@@ -391,8 +493,70 @@ export default function App() {
         {/* Dynamic Card Area */}
         <View style={styles.bottomCard}>
 
-          {/* STATE 1: ACTIVE TRIP IN PROGRESS */}
-          {tripState.isTripRunning ? (
+          {/* STATE 4: MAP PIN DROPPED - PREVIEW CARD */}
+          {(tempMapPin || resolvingMapPin) ? (
+            <View style={styles.previewPanel}>
+              <View style={styles.panelHeaderRow}>
+                <Text style={styles.selectionTitle}>Selected Location</Text>
+                <TouchableOpacity onPress={() => setTempMapPin(null)}>
+                  <Text style={styles.cancelText}>Dismiss</Text>
+                </TouchableOpacity>
+              </View>
+
+              {resolvingMapPin ? (
+                <View style={styles.previewLoading}>
+                  <ActivityIndicator color={Theme.colors.glowCyan} style={{ marginBottom: 12 }} />
+                  <Text style={styles.previewLoadingText}>Resolving location details...</Text>
+                </View>
+              ) : tempMapPin ? (
+                <View style={styles.previewInfo}>
+                  <View style={styles.previewNameRow}>
+                    <Ionicons
+                      name={
+                        tempMapPin.category === 'transit'
+                          ? 'train-outline'
+                          : tempMapPin.category === 'address'
+                            ? 'location-outline'
+                            : 'pin-outline'
+                      }
+                      size={20}
+                      color={Theme.colors.glowCyan}
+                      style={{ marginRight: 8 }}
+                    />
+                    <Text style={styles.selectedStationName} numberOfLines={1}>
+                      {tempMapPin.name}
+                    </Text>
+                  </View>
+                  <Text style={styles.previewSubAddress}>{tempMapPin.subAddress}</Text>
+
+                  <View style={styles.previewButtonsRow}>
+                    <TouchableOpacity
+                      style={styles.previewCancelBtn}
+                      onPress={() => setTempMapPin(null)}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.previewCancelBtnText}>CANCEL</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.previewConfirmBtn}
+                      onPress={() => {
+                        setSelectedStation(tempMapPin);
+                        setTempMapPin(null);
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="checkmark-circle-outline" size={16} color={Theme.colors.background} style={{ marginRight: 6 }} />
+                      <Text style={styles.previewConfirmBtnText}>SET DESTINATION</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          )
+
+          /* STATE 1: ACTIVE TRIP IN PROGRESS */
+          : tripState.isTripRunning ? (
             <View style={styles.activePanel}>
               
               <View style={styles.activeHeader}>
@@ -1176,5 +1340,122 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     flexShrink: 1,
+  },
+  favouriteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.03)',
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+  },
+  favouriteIconWrap: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(102, 252, 241, 0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+  },
+  favouriteRowText: {
+    color: Theme.colors.textPrimary,
+    fontSize: 13,
+    fontWeight: '600',
+    flex: 1,
+  },
+  // STATE 4 (Preview) styles
+  previewPanel: {
+    width: '100%',
+    paddingBottom: 4,
+  },
+  previewLoading: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 30,
+  },
+  previewLoadingText: {
+    color: Theme.colors.textSecondary,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  previewInfo: {
+    marginTop: 8,
+  },
+  previewNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  previewSubAddress: {
+    color: Theme.colors.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+    marginBottom: 20,
+    paddingLeft: 28,
+  },
+  previewButtonsRow: {
+    flexDirection: 'row',
+    gap: 12,
+    width: '100%',
+  },
+  previewCancelBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: Theme.colors.border,
+    borderRadius: 12,
+    height: 48,
+  },
+  previewCancelBtnText: {
+    color: Theme.colors.textSecondary,
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  previewConfirmBtn: {
+    flex: 1.5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Theme.colors.glowCyan,
+    borderRadius: 12,
+    height: 48,
+    ...Theme.glowShadow(Theme.colors.glowCyan),
+  },
+  previewConfirmBtnText: {
+    color: Theme.colors.background,
+    fontSize: 13,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  targetMarkerContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 40,
+    height: 40,
+  },
+  targetMarkerDot: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: Theme.colors.glowCyan,
+    borderWidth: 2,
+    borderColor: Theme.colors.background,
+    position: 'absolute',
+    ...Theme.glowShadow(Theme.colors.glowCyan),
+  },
+  targetMarkerPulse: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(102, 252, 241, 0.25)',
+    borderWidth: 1.5,
+    borderColor: Theme.colors.glowCyan,
+    position: 'absolute',
   },
 });

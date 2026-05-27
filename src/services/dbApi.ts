@@ -191,4 +191,26 @@ export const dbApi = {
       provenance: item.provenance || '',
     }));
   },
+
+  async reverseGeocode(latitude: number, longitude: number): Promise<DBStation | null> {
+    try {
+      const response = await fetch(`${PHOTON_BASE_URL.replace('/api', '')}/reverse?lat=${latitude}&lon=${longitude}`);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+      const stations = dbApi.parseStations(data);
+      if (stations.length > 0) {
+        return stations[0];
+      }
+    } catch (error) {
+      console.error('OSM/Photon reverse geocoding failed:', error);
+    }
+    // Fallback: Return a generic "Dropped Pin" station if geocoding fails or is offline
+    return {
+      id: `custom_${latitude.toFixed(6)}_${longitude.toFixed(6)}`,
+      name: 'Dropped Pin',
+      location: { latitude, longitude },
+      category: 'poi',
+      subAddress: `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`,
+    };
+  },
 };
