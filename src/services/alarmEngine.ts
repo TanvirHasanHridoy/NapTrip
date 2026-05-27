@@ -4,6 +4,7 @@ import { Asset } from 'expo-asset';
 import * as Notifications from 'expo-notifications';
 import * as Location from 'expo-location';
 import { DBStation, dbApi } from './dbApi';
+import { alarmSettings } from './alarmSettings';
 
 export interface TripState {
   destination: DBStation | null;
@@ -13,6 +14,12 @@ export interface TripState {
   actualArrivalTime: string | null;
   delaySeconds: number;
   distanceToDestinationMeters: number | null;
+  /** Distance captured at the moment the trip started — used for journey % calculation */
+  startingDistanceMeters: number | null;
+  /** Current GPS speed in m/s — used for speed-based ETA */
+  currentSpeedMps: number | null;
+  /** Current user coordinates — exposed for map polyline rendering */
+  currentCoords: { latitude: number; longitude: number } | null;
   isTripRunning: boolean;
   isAlarmTriggered: boolean;
   isSnoozed: boolean;
@@ -29,6 +36,9 @@ class AlarmEngineSingleton {
     actualArrivalTime: null,
     delaySeconds: 0,
     distanceToDestinationMeters: null,
+    startingDistanceMeters: null,
+    currentSpeedMps: null,
+    currentCoords: null,
     isTripRunning: false,
     isAlarmTriggered: false,
     isSnoozed: false,
@@ -38,10 +48,8 @@ class AlarmEngineSingleton {
   private soundObject: Audio.Sound | null = null;
   private delayPollInterval: any = null;
   private snoozeTimer: any = null;
+  private escalationInterval: any = null;
   private isAudioConfigured = false;
-
-  // High-quality loopable alarm beep (FreeCodeCamp open Pomodoro CDN)
-  private readonly alarmSoundUrl = 'https://raw.githubusercontent.com/freeCodeCamp/cdn/master/build/testable-projects-fcc/audio/BeepSound.wav';
 
   constructor() {
     // Configure foreground notifications handling
@@ -55,6 +63,8 @@ class AlarmEngineSingleton {
       }),
     });
     this.setupNotificationChannel();
+    // Warm up alarm settings cache from AsyncStorage
+    alarmSettings.load();
   }
 
   // Subscribe UI components to state changes
@@ -168,6 +178,9 @@ class AlarmEngineSingleton {
       actualArrivalTime: plannedArrival,
       delaySeconds: 0,
       distanceToDestinationMeters: null,
+      startingDistanceMeters: null,
+      currentSpeedMps: null,
+      currentCoords: null,
       isTripRunning: true,
       isAlarmTriggered: false,
       isSnoozed: false,
@@ -222,6 +235,9 @@ class AlarmEngineSingleton {
     this.state.isAlarmTriggered = false;
     this.state.isSnoozed = false;
     this.state.distanceToDestinationMeters = null;
+    this.state.startingDistanceMeters = null;
+    this.state.currentSpeedMps = null;
+    this.state.currentCoords = null;
     this.notify();
 
     // Stop audio & vibration
@@ -251,7 +267,7 @@ class AlarmEngineSingleton {
   /**
    * Checks current device coordinates against destination to trigger alarm
    */
-  checkLocation(latitude: number, longitude: number) {
+  checkLocation(latitude: number, longitude: number, speedMps?: number | null) {
     if (!this.state.isTripRunning || !this.state.destination || this.state.isAlarmTriggered) return;
 
     const dest = this.state.destination.location;
@@ -262,7 +278,21 @@ class AlarmEngineSingleton {
       dest.longitude
     );
 
-    this.state.distanceToDestinationMeters = Math.round(distance);
+    const roundedDistance = Math.round(distance);
+
+    // Capture the starting distance once on the first valid location update
+    if (this.state.startingDistanceMeters === null && roundedDistance > 0) {
+      this.state.startingDistanceMeters = roundedDistance;
+    }
+
+    this.state.distanceToDestinationMeters = roundedDistance;
+    this.state.currentCoords = { latitude, longitude };
+
+    // Update speed (m/s) — clamp negatives from GPS to null
+    if (speedMps !== undefined && speedMps !== null && speedMps >= 0) {
+      this.state.currentSpeedMps = speedMps;
+    }
+
     this.notify();
 
     // Geofence Trigger Condition: sound the alarm when inside the chosen wake-up radius
@@ -298,23 +328,50 @@ class AlarmEngineSingleton {
       console.error('Failed to trigger Expo Notification:', e);
     }
 
-    // 2. Play Max-Volume Audio (configured to bypass iOS silent switch)
+    // 2. Play Audio — use chosen ringtone, starting at escalated or full volume
     await this.configureAudioSession();
     try {
       if (this.soundObject) {
         await this.soundObject.unloadAsync();
       }
 
-      // Download the asset locally to bypass iOS HTTP/ATS stream issues (Error -1102)
-      const asset = Asset.fromModule(require('../../assets/alarm.wav'));
-      await asset.downloadAsync();
-      const soundSource = asset.localUri ? { uri: asset.localUri } : require('../../assets/alarm.wav');
+      const settings = alarmSettings.get();
+      const ringtoneSource = alarmSettings.getRingtoneSource();
+      const startVolume = settings.escalateVolume ? 0.5 : 1.0;
+
+      // Use expo-asset for local require() sources to get a file:// URI (bypasses iOS ATS)
+      let resolvedSource = ringtoneSource;
+      if (typeof ringtoneSource === 'number') {
+        // It's a require() module number
+        const asset = Asset.fromModule(ringtoneSource);
+        await asset.downloadAsync();
+        resolvedSource = asset.localUri ? { uri: asset.localUri } : ringtoneSource;
+      }
 
       const { sound } = await Audio.Sound.createAsync(
-        soundSource,
-        { shouldPlay: true, isLooping: true, volume: 1.0 }
+        resolvedSource,
+        { shouldPlay: true, isLooping: true, volume: startVolume }
       );
       this.soundObject = sound;
+
+      // Escalation: increase volume by 10% every 10 seconds until max
+      if (settings.escalateVolume) {
+        let currentVolume = startVolume;
+        this.escalationInterval = setInterval(async () => {
+          if (!this.soundObject || currentVolume >= 1.0) {
+            clearInterval(this.escalationInterval);
+            this.escalationInterval = null;
+            return;
+          }
+          currentVolume = Math.min(1.0, currentVolume + 0.1);
+          try {
+            await this.soundObject.setVolumeAsync(currentVolume);
+          } catch {
+            clearInterval(this.escalationInterval);
+            this.escalationInterval = null;
+          }
+        }, 10_000);
+      }
     } catch (e) {
       console.error('Failed to play alarm audio:', e);
     }
@@ -330,6 +387,13 @@ class AlarmEngineSingleton {
 
   private async stopAudioAndVibration() {
     Vibration.cancel();
+
+    // Stop escalation ramp
+    if (this.escalationInterval) {
+      clearInterval(this.escalationInterval);
+      this.escalationInterval = null;
+    }
+
     if (this.soundObject) {
       try {
         await this.soundObject.stopAsync();

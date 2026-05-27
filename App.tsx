@@ -11,10 +11,12 @@ import {
   ScrollView,
   KeyboardAvoidingView,
   Alert,
+  Share,
 } from 'react-native';
-import MapView, { Marker, Circle } from 'react-native-maps';
+import MapView, { Marker, Circle, Polyline } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { Theme } from './src/theme/colors';
 import { AlarmEngine, TripState } from './src/services/alarmEngine';
@@ -22,6 +24,8 @@ import { dbApi, DBStation, DBArrival } from './src/services/dbApi';
 import { StationSearch } from './src/components/StationSearch';
 import { AlarmOverlay } from './src/components/AlarmOverlay';
 import { SettingsModal } from './src/components/SettingsModal';
+import { JourneyProgressBar } from './src/components/JourneyProgressBar';
+import { OnboardingModal } from './src/components/OnboardingModal';
 
 export default function App() {
   const [tripState, setTripState] = useState<TripState>(AlarmEngine.getState());
@@ -37,6 +41,77 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [wakeUpRadius, setWakeUpRadius] = useState(2000); // in meters
   const [lineFilter, setLineFilter] = useState('');
+
+  // Recent Destinations
+  const [recentDestinations, setRecentDestinations] = useState<DBStation[]>([]);
+
+  // Load recent destinations from AsyncStorage on mount
+  useEffect(() => {
+    AsyncStorage.getItem('naptrip_recent_destinations')
+      .then((raw) => {
+        if (raw) setRecentDestinations(JSON.parse(raw));
+      })
+      .catch(() => {});
+  }, []);
+
+  /** Prepend destination to recents list, deduplicate by id, cap at 5 */
+  const saveRecentDestination = async (station: DBStation) => {
+    try {
+      const updated = [
+        station,
+        ...recentDestinations.filter((s) => s.id !== station.id),
+      ].slice(0, 5);
+      setRecentDestinations(updated);
+      await AsyncStorage.setItem('naptrip_recent_destinations', JSON.stringify(updated));
+    } catch (e) {
+      console.warn('Failed to save recent destination:', e);
+    }
+  };
+
+  // Favourites
+  const [favourites, setFavourites] = useState<DBStation[]>([]);
+
+  useEffect(() => {
+    AsyncStorage.getItem('naptrip_favourites')
+      .then((raw) => { if (raw) setFavourites(JSON.parse(raw)); })
+      .catch(() => {});
+  }, []);
+
+  const isFavourite = (station: DBStation) => favourites.some((f) => f.id === station.id);
+
+  const toggleFavourite = async (station: DBStation) => {
+    let updated: DBStation[];
+    if (isFavourite(station)) {
+      updated = favourites.filter((f) => f.id !== station.id);
+    } else {
+      updated = [station, ...favourites];
+    }
+    setFavourites(updated);
+    try {
+      await AsyncStorage.setItem('naptrip_favourites', JSON.stringify(updated));
+    } catch (e) {
+      console.warn('Failed to save favourites:', e);
+    }
+  };
+
+  // Onboarding: null = loading, false = not done, true = done
+  const [hasOnboarded, setHasOnboarded] = useState<boolean | null>(null);
+
+  // Check AsyncStorage for onboarding completion on first mount
+  useEffect(() => {
+    AsyncStorage.getItem('naptrip_onboarded')
+      .then((value) => setHasOnboarded(value === 'true'))
+      .catch(() => setHasOnboarded(false));
+  }, []);
+
+  const handleOnboardingComplete = async () => {
+    try {
+      await AsyncStorage.setItem('naptrip_onboarded', 'true');
+    } catch (e) {
+      console.warn('Failed to save onboarding state:', e);
+    }
+    setHasOnboarded(true);
+  };
 
 
   // 1. Subscribe to the AlarmEngine singleton state
@@ -66,9 +141,13 @@ export default function App() {
         },
         (newLoc) => {
           setCurrentLocation(newLoc);
-          // Pipe current coordinates to alarm engine if trip is active
+          // Pipe current coordinates + speed to alarm engine if trip is active
           if (AlarmEngine.getState().isTripRunning) {
-            AlarmEngine.checkLocation(newLoc.coords.latitude, newLoc.coords.longitude);
+            AlarmEngine.checkLocation(
+              newLoc.coords.latitude,
+              newLoc.coords.longitude,
+              newLoc.coords.speed,
+            );
           }
         }
       );
@@ -127,6 +206,9 @@ export default function App() {
         finalLine,
         arrivalTime
       );
+
+      // Save to recents after a successful trip start
+      await saveRecentDestination(selectedStation);
     } catch (err: any) {
       console.warn('Failed to start sleep mode:', err);
       Alert.alert(
@@ -141,6 +223,34 @@ export default function App() {
     AlarmEngine.stopTrip();
     setSelectedStation(null);
     setSelectedArrival(null);
+  };
+
+  /** Composes and opens a native share sheet with the current ETA */
+  const handleShareEta = async () => {
+    const destName = tripState.destination?.name || 'my stop';
+    const scheduledTime = formatTime(tripState.actualArrivalTime);
+    const etaLine = speedEtaLabel !== '--:--'
+      ? `Speed ETA: ${speedEtaLabel}`
+      : `Scheduled arrival: ${scheduledTime}`;
+    const distLine = tripState.distanceToDestinationMeters !== null
+      ? `${formatDistance(tripState.distanceToDestinationMeters)} remaining`
+      : '';
+
+    const message = [
+      `📍 I'm on my way to ${destName} and using Naptrip to wake me up.`,
+      distLine,
+      etaLine,
+      '',
+      '— Sent via Naptrip (Smart Commuter Alarms)',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      await Share.share({ message });
+    } catch (e: any) {
+      console.warn('Share failed:', e);
+    }
   };
 
   const formatDistance = (meters: number | null): string => {
@@ -162,6 +272,30 @@ export default function App() {
     const date = new Date(isoString);
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
+
+  /** Journey completion: 0–100 based on starting vs current distance */
+  const journeyProgressPercent = (() => {
+    const start = tripState.startingDistanceMeters;
+    const current = tripState.distanceToDestinationMeters;
+    if (!start || start === 0 || current === null) return 0;
+    return Math.min(100, Math.max(0, ((start - current) / start) * 100));
+  })();
+
+  /** Speed-based ETA: now + (distance / speed) */
+  const speedEtaLabel = (() => {
+    const speed = tripState.currentSpeedMps;
+    const dist = tripState.distanceToDestinationMeters;
+    if (!speed || speed < 0.5 || dist === null || dist === 0) return '--:--';
+    const etaMs = Date.now() + (dist / speed) * 1000;
+    return new Date(etaMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  })();
+
+  /** Show walking hint when within 500m */
+  const showWalkingHint =
+    tripState.isTripRunning &&
+    tripState.distanceToDestinationMeters !== null &&
+    tripState.distanceToDestinationMeters <= 500 &&
+    !tripState.isAlarmTriggered;
 
   // Center coordinate calculation
   const mapCenter = tripState.isTripRunning && tripState.destination
@@ -217,6 +351,19 @@ export default function App() {
             />
           </>
         )}
+
+        {/* Route Polyline: dashed line from user → destination (active trip only) */}
+        {tripState.isTripRunning && tripState.currentCoords && tripState.destination && (
+          <Polyline
+            coordinates={[
+              tripState.currentCoords,
+              tripState.destination.location,
+            ]}
+            strokeColor={Theme.colors.glowCyan}
+            strokeWidth={2.5}
+            lineDashPattern={[8, 6]}
+          />
+        )}
       </MapView>
 
       {/* Interface Panel Overlay */}
@@ -254,19 +401,38 @@ export default function App() {
               </View>
 
               <Text style={styles.destinationName}>{tripState.destination?.name}</Text>
+
+              {/* Journey Progress Bar */}
+              <JourneyProgressBar progressPercent={journeyProgressPercent} />
+
+              {/* Walking hint when very close to stop */}
+              {showWalkingHint && (
+                <View style={styles.walkingHintBanner}>
+                  <Ionicons name="walk" size={16} color={Theme.colors.glowGreen} style={{ marginRight: 8 }} />
+                  <Text style={styles.walkingHintText}>
+                    You're {formatDistance(tripState.distanceToDestinationMeters)} away — head to the platform!
+                  </Text>
+                </View>
+              )}
               
               <View style={styles.statGrid}>
                 
                 <View style={styles.statBox}>
                   <Ionicons name="navigate-outline" size={16} color={Theme.colors.glowCyan} />
-                  <Text style={styles.statLabel}>Distance Remaining</Text>
+                  <Text style={styles.statLabel}>Distance Left</Text>
                   <Text style={styles.statVal}>{formatDistance(tripState.distanceToDestinationMeters)}</Text>
                 </View>
 
                 <View style={styles.statBox}>
                   <Ionicons name="time-outline" size={16} color={Theme.colors.glowGreen} />
-                  <Text style={styles.statLabel}>Estimated Arrival</Text>
+                  <Text style={styles.statLabel}>Scheduled Arrival</Text>
                   <Text style={styles.statVal}>{formatTime(tripState.actualArrivalTime)}</Text>
+                </View>
+
+                <View style={styles.statBox}>
+                  <Ionicons name="speedometer-outline" size={16} color={Theme.colors.glowCyan} />
+                  <Text style={styles.statLabel}>Speed ETA</Text>
+                  <Text style={styles.statVal}>{speedEtaLabel}</Text>
                 </View>
 
               </View>
@@ -281,22 +447,33 @@ export default function App() {
                   styles.delayText,
                   { color: tripState.delaySeconds > 0 ? Theme.colors.glowOrange : Theme.colors.glowGreen }
                 ]}>
-                  DB Live: {formatDelay(tripState.delaySeconds)}
+                  Live: {formatDelay(tripState.delaySeconds)}
                 </Text>
                 {tripState.lineName ? (
                   <Text style={styles.lineTag}>Line: {tripState.lineName}</Text>
                 ) : null}
               </View>
 
+              {/* Share ETA + Abort row */}
+              <View style={styles.shareRow}>
+                <TouchableOpacity
+                  style={styles.shareBtn}
+                  onPress={handleShareEta}
+                  activeOpacity={0.75}
+                >
+                  <Ionicons name="share-social-outline" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.shareBtnText}>SHARE ETA</Text>
+                </TouchableOpacity>
 
-              <TouchableOpacity 
-                style={styles.abortBtn} 
-                onPress={handleStopTrip}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="power" size={18} color={Theme.colors.background} style={{ marginRight: 6 }} />
-                <Text style={styles.abortBtnText}>ABORT SLEEP MODE</Text>
-              </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.abortBtn}
+                  onPress={handleStopTrip}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="power" size={18} color={Theme.colors.background} style={{ marginRight: 6 }} />
+                  <Text style={styles.abortBtnText}>ABORT</Text>
+                </TouchableOpacity>
+              </View>
 
             </View>
           ) 
@@ -307,9 +484,22 @@ export default function App() {
               
               <View style={styles.panelHeaderRow}>
                 <Text style={styles.selectionTitle}>Setup Destination</Text>
-                <TouchableOpacity onPress={() => setSelectedStation(null)}>
-                  <Text style={styles.cancelText}>Cancel</Text>
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                  {/* Favourite star toggle */}
+                  <TouchableOpacity
+                    onPress={() => toggleFavourite(selectedStation)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Ionicons
+                      name={isFavourite(selectedStation) ? 'star' : 'star-outline'}
+                      size={20}
+                      color={isFavourite(selectedStation) ? '#FFD700' : Theme.colors.textSecondary}
+                    />
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => setSelectedStation(null)}>
+                    <Text style={styles.cancelText}>Cancel</Text>
+                  </TouchableOpacity>
+                </View>
               </View>
 
               <Text style={styles.selectedStationName}>{selectedStation.name}</Text>
@@ -396,6 +586,88 @@ export default function App() {
                 />
               </View>
 
+              {/* Favourites Section */}
+              {favourites.length > 0 && (
+                <View style={styles.recentsSection}>
+                  <View style={styles.recentsHeaderRow}>
+                    <Ionicons name="star" size={13} color="#FFD700" style={{ marginRight: 5 }} />
+                    <Text style={styles.recentsLabel}>FAVOURITES</Text>
+                  </View>
+                  {favourites.map((dest) => {
+                    const iconName =
+                      dest.category === 'transit'
+                        ? 'train-outline'
+                        : dest.category === 'address'
+                        ? 'home-outline'
+                        : 'location-outline';
+                    return (
+                      <TouchableOpacity
+                        key={dest.id}
+                        style={styles.favouriteRow}
+                        onPress={() => setSelectedStation(dest)}
+                        activeOpacity={0.75}
+                      >
+                        <View style={styles.favouriteIconWrap}>
+                          <Ionicons name={iconName} size={15} color={Theme.colors.glowCyan} />
+                        </View>
+                        <Text style={styles.favouriteRowText} numberOfLines={1}>
+                          {dest.name}
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => toggleFavourite(dest)}
+                          hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }}
+                        >
+                          <Ionicons name="star" size={15} color="#FFD700" />
+                        </TouchableOpacity>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+
+              {/* Recent Destinations Row */}
+              {recentDestinations.length > 0 && (
+                <View style={styles.recentsSection}>
+                  <View style={styles.recentsHeaderRow}>
+                    <Ionicons name="time-outline" size={13} color={Theme.colors.textSecondary} style={{ marginRight: 5 }} />
+                    <Text style={styles.recentsLabel}>RECENT</Text>
+                  </View>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={styles.recentsScroll}
+                    contentContainerStyle={{ gap: 8 }}
+                  >
+                    {recentDestinations.map((dest) => {
+                      const iconName =
+                        dest.category === 'transit'
+                          ? 'train-outline'
+                          : dest.category === 'address'
+                          ? 'home-outline'
+                          : 'location-outline';
+                      return (
+                        <TouchableOpacity
+                          key={dest.id}
+                          style={styles.recentChip}
+                          onPress={() => setSelectedStation(dest)}
+                          activeOpacity={0.75}
+                        >
+                          <Ionicons
+                            name={iconName}
+                            size={13}
+                            color={Theme.colors.glowCyan}
+                            style={{ marginRight: 6 }}
+                          />
+                          <Text style={styles.recentChipText} numberOfLines={1}>
+                            {dest.name}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              )}
+
               <View style={styles.quickSettingsRow}>
                 <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
                   <Ionicons name="expand" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
@@ -433,6 +705,12 @@ export default function App() {
         onSaveRadius={setWakeUpRadius}
         lineFilter={lineFilter}
         onSaveLineFilter={setLineFilter}
+      />
+
+      {/* First-launch onboarding — shown until user completes or skips */}
+      <OnboardingModal
+        visible={hasOnboarded === false}
+        onComplete={handleOnboardingComplete}
       />
 
     </SafeAreaView>
@@ -591,32 +869,50 @@ const styles = StyleSheet.create({
     color: Theme.colors.textPrimary,
     fontSize: 22,
     fontWeight: '800',
-    marginBottom: 16,
+    marginBottom: 10,
+  },
+  walkingHintBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(0, 230, 118, 0.08)',
+    borderWidth: 1,
+    borderColor: Theme.colors.glowGreen,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginBottom: 14,
+    ...Theme.glowShadow(Theme.colors.glowGreen),
+  },
+  walkingHintText: {
+    color: Theme.colors.glowGreen,
+    fontSize: 12,
+    fontWeight: '700',
+    flex: 1,
   },
   statGrid: {
     flexDirection: 'row',
-    gap: 12,
-    marginBottom: 16,
+    gap: 8,
+    marginBottom: 12,
   },
   statBox: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.2)',
     borderWidth: 1,
     borderColor: Theme.colors.border,
-    borderRadius: 14,
-    padding: 12,
+    borderRadius: 12,
+    padding: 10,
   },
   statLabel: {
     color: Theme.colors.textSecondary,
-    fontSize: 10,
+    fontSize: 9,
     fontWeight: '500',
-    marginTop: 6,
+    marginTop: 5,
   },
   statVal: {
     color: Theme.colors.textPrimary,
-    fontSize: 16,
+    fontSize: 13,
     fontWeight: '800',
-    marginTop: 4,
+    marginTop: 3,
   },
   delayStatusRow: {
     flexDirection: 'row',
@@ -642,7 +938,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     borderRadius: 6,
   },
+  shareRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 2,
+  },
+  shareBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: Theme.colors.glowCyan,
+    borderRadius: 14,
+    height: 50,
+    paddingHorizontal: 16,
+    backgroundColor: 'rgba(102, 252, 241, 0.06)',
+  },
+  shareBtnText: {
+    color: Theme.colors.glowCyan,
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
   abortBtn: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -822,5 +1141,40 @@ const styles = StyleSheet.create({
     color: Theme.colors.textPrimary,
     fontSize: 11,
     fontWeight: '600',
+  },
+  // Recent Destinations styles
+  recentsSection: {
+    marginBottom: 4,
+  },
+  recentsHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  recentsLabel: {
+    color: Theme.colors.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1,
+  },
+  recentsScroll: {
+    flexGrow: 0,
+  },
+  recentChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(102, 252, 241, 0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(102, 252, 241, 0.2)',
+    borderRadius: 20,
+    paddingVertical: 7,
+    paddingHorizontal: 13,
+    maxWidth: 160,
+  },
+  recentChipText: {
+    color: Theme.colors.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+    flexShrink: 1,
   },
 });

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -10,9 +10,13 @@ import {
   Linking,
   Platform,
   Alert,
+  Switch,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { Audio } from 'expo-av';
+import { Asset } from 'expo-asset';
 import { Theme } from '../theme/colors';
+import { alarmSettings, RINGTONE_OPTIONS, AlarmSettings } from '../services/alarmSettings';
 
 interface SettingsModalProps {
   visible: boolean;
@@ -40,10 +44,99 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSaveLineFilter,
 }) => {
   const [localLine, setLocalLine] = useState(lineFilter);
+  const [currentSettings, setCurrentSettings] = useState<AlarmSettings>(alarmSettings.get());
+  const [previewSound, setPreviewSound] = useState<Audio.Sound | null>(null);
+  const [previewingId, setPreviewingId] = useState<string | null>(null);
+
+  // Sync settings cache when modal opens
+  useEffect(() => {
+    if (visible) {
+      alarmSettings.load().then(setCurrentSettings);
+    }
+  }, [visible]);
+
+  // Stop preview when modal closes
+  useEffect(() => {
+    if (!visible) stopPreview();
+  }, [visible]);
 
   const handleSave = () => {
+    stopPreview();
     onSaveLineFilter(localLine);
     onClose();
+  };
+
+  const selectRingtone = async (id: string) => {
+    stopPreview();
+    const updated = { ...currentSettings, ringtoneId: id };
+    setCurrentSettings(updated);
+    await alarmSettings.save({ ringtoneId: id });
+  };
+
+  const toggleEscalation = async (val: boolean) => {
+    const updated = { ...currentSettings, escalateVolume: val };
+    setCurrentSettings(updated);
+    await alarmSettings.save({ escalateVolume: val });
+  };
+
+  const stopPreview = async () => {
+    if (previewSound) {
+      try {
+        await previewSound.stopAsync();
+        await previewSound.unloadAsync();
+      } catch {}
+      setPreviewSound(null);
+    }
+    setPreviewingId(null);
+  };
+
+  const playPreview = async (optionId: string) => {
+    // If tapping the same one that's playing, stop it
+    if (previewingId === optionId) {
+      await stopPreview();
+      return;
+    }
+    await stopPreview();
+
+    const option = RINGTONE_OPTIONS.find((r) => r.id === optionId);
+    if (!option) return;
+
+    try {
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: false,
+        playsInSilentModeIOS: true,
+        shouldDuckAndroid: true,
+        staysActiveInBackground: false,
+      });
+
+      let source = option.source;
+      if (typeof source === 'number') {
+        const asset = Asset.fromModule(source);
+        await asset.downloadAsync();
+        source = asset.localUri ? { uri: asset.localUri } : source;
+      }
+
+      const { sound } = await Audio.Sound.createAsync(
+        source,
+        { shouldPlay: true, isLooping: false, volume: 0.8 }
+      );
+
+      // Auto-stop after 3s preview
+      sound.setOnPlaybackStatusUpdate((status) => {
+        if (!status.isLoaded) return;
+        if (status.didJustFinish) {
+          sound.unloadAsync().catch(() => {});
+          setPreviewSound(null);
+          setPreviewingId(null);
+        }
+      });
+
+      setPreviewSound(sound);
+      setPreviewingId(optionId);
+    } catch (e) {
+      console.warn('Preview failed:', e);
+      setPreviewingId(null);
+    }
   };
 
   const openBatterySettings = () => {
@@ -78,20 +171,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>Wake Up Radius</Text>
               <Text style={styles.sectionDesc}>Select how far from the station you want to be awoken:</Text>
-              <View style={styles.radiusContainer}>
+              <View style={styles.chipGrid}>
                 {RADIUS_OPTIONS.map((opt) => (
                   <TouchableOpacity
                     key={opt.value}
                     style={[
-                      styles.radiusBtn,
-                      radius === opt.value && styles.radiusBtnActive,
+                      styles.chip,
+                      radius === opt.value && styles.chipActive,
                     ]}
                     onPress={() => onSaveRadius(opt.value)}
                   >
                     <Text
                       style={[
-                        styles.radiusBtnText,
-                        radius === opt.value && styles.radiusBtnTextActive,
+                        styles.chipText,
+                        radius === opt.value && styles.chipTextActive,
                       ]}
                     >
                       {opt.label}
@@ -101,9 +194,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </View>
             </View>
 
+            {/* Alarm Sound Picker */}
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Alarm Sound</Text>
+              <Text style={styles.sectionDesc}>Choose your wake-up ringtone. Tap the play button to preview:</Text>
+              
+              {RINGTONE_OPTIONS.map((opt) => {
+                const isSelected = currentSettings.ringtoneId === opt.id;
+                const isPreviewing = previewingId === opt.id;
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    style={[styles.ringtoneRow, isSelected && styles.ringtoneRowActive]}
+                    onPress={() => selectRingtone(opt.id)}
+                    activeOpacity={0.75}
+                  >
+                    <Text style={styles.ringtoneEmoji}>{opt.emoji}</Text>
+                    <Text style={[styles.ringtoneLabel, isSelected && styles.ringtoneLabelActive]}>
+                      {opt.label}
+                    </Text>
+                    {isSelected && (
+                      <Ionicons
+                        name="checkmark-circle"
+                        size={18}
+                        color={Theme.colors.glowCyan}
+                        style={{ marginLeft: 'auto', marginRight: 10 }}
+                      />
+                    )}
+                    <TouchableOpacity
+                      onPress={() => playPreview(opt.id)}
+                      style={[styles.previewBtn, isPreviewing && styles.previewBtnActive]}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    >
+                      <Ionicons
+                        name={isPreviewing ? 'stop' : 'play'}
+                        size={14}
+                        color={isPreviewing ? Theme.colors.background : Theme.colors.glowCyan}
+                      />
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {/* Escalating Volume Toggle */}
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>Escalating Volume</Text>
+              <View style={styles.toggleRow}>
+                <View style={{ flex: 1, marginRight: 16 }}>
+                  <Text style={styles.sectionDesc}>
+                    Starts at 50% volume and gradually increases to 100% over ~50 seconds — gentler on the first few seconds.
+                  </Text>
+                </View>
+                <Switch
+                  value={currentSettings.escalateVolume}
+                  onValueChange={toggleEscalation}
+                  trackColor={{ false: Theme.colors.border, true: Theme.colors.glowCyan + '55' }}
+                  thumbColor={currentSettings.escalateVolume ? Theme.colors.glowCyan : Theme.colors.muted}
+                  ios_backgroundColor={Theme.colors.border}
+                />
+              </View>
+            </View>
+
             {/* Train Line Filters */}
             <View style={styles.section}>
-              <Text style={styles.sectionTitle}>Deutsche Bahn Line Filter</Text>
+              <Text style={styles.sectionTitle}>Train Line Filter</Text>
               <Text style={styles.sectionDesc}>Filter delays based on your specific train (e.g. ICE 74, RE 1, S3):</Text>
               <View style={styles.inputContainer}>
                 <Ionicons name="git-branch" size={18} color={Theme.colors.accent} style={styles.inputIcon} />
@@ -116,8 +271,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </View>
             </View>
-
-
 
             {/* OS Optimization Exclusions */}
             <View style={styles.section}>
@@ -150,7 +303,7 @@ const styles = StyleSheet.create({
   },
   modalCard: {
     width: '100%',
-    maxHeight: '85%',
+    maxHeight: '88%',
     backgroundColor: Theme.colors.cardBg,
     borderRadius: 22,
     borderWidth: 1,
@@ -197,12 +350,13 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     marginBottom: 12,
   },
-  radiusContainer: {
+  // Radius chips
+  chipGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
   },
-  radiusBtn: {
+  chip: {
     backgroundColor: 'rgba(255,255,255,0.05)',
     borderWidth: 1,
     borderColor: Theme.colors.border,
@@ -212,19 +366,68 @@ const styles = StyleSheet.create({
     minWidth: 60,
     alignItems: 'center',
   },
-  radiusBtnActive: {
+  chipActive: {
     backgroundColor: Theme.colors.glowCyan + '15',
     borderColor: Theme.colors.glowCyan,
   },
-  radiusBtnText: {
+  chipText: {
     color: Theme.colors.textSecondary,
     fontSize: 13,
     fontWeight: '500',
   },
-  radiusBtnTextActive: {
+  chipTextActive: {
     color: Theme.colors.glowCyan,
     fontWeight: '700',
   },
+  // Ringtone rows
+  ringtoneRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.03)',
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    marginBottom: 8,
+  },
+  ringtoneRowActive: {
+    borderColor: Theme.colors.glowCyan,
+    backgroundColor: 'rgba(102, 252, 241, 0.05)',
+  },
+  ringtoneEmoji: {
+    fontSize: 20,
+    marginRight: 12,
+  },
+  ringtoneLabel: {
+    color: Theme.colors.textSecondary,
+    fontSize: 14,
+    fontWeight: '500',
+    flex: 1,
+  },
+  ringtoneLabelActive: {
+    color: Theme.colors.textPrimary,
+    fontWeight: '700',
+  },
+  previewBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(102, 252, 241, 0.1)',
+    borderWidth: 1,
+    borderColor: Theme.colors.glowCyan,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  previewBtnActive: {
+    backgroundColor: Theme.colors.glowCyan,
+  },
+  // Escalation toggle
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  // Line filter input
   inputContainer: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -243,7 +446,7 @@ const styles = StyleSheet.create({
     color: Theme.colors.textPrimary,
     fontSize: 14,
   },
-
+  // Battery button
   batteryBtn: {
     flexDirection: 'row',
     alignItems: 'center',
