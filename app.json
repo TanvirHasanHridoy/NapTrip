@@ -22,6 +22,11 @@
     },
     "android": {
       "package": "com.commuter.naptrip",
+      "config": {
+        "googleMaps": {
+          "apiKey": "AIzaSyDummyMapsKeyPlaceholderForNaptrip"
+        }
+      },
       "adaptiveIcon": {
         "backgroundColor": "#12131A",
         "foregroundImage": "./assets/android-icon-foreground.png",
