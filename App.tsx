@@ -120,6 +120,9 @@ export default function App() {
 
   // 1. Subscribe to the AlarmEngine singleton state
   useEffect(() => {
+    // Safely configure notification channels & request permissions after component mounts
+    AlarmEngine.initialize();
+
     const unsubscribe = AlarmEngine.subscribe((state) => {
       setTripState(state);
     });

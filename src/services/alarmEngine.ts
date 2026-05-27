@@ -67,9 +67,19 @@ class AlarmEngineSingleton {
         shouldSetBadge: false,
       }),
     });
-    this.setupNotificationChannel();
     // Warm up alarm settings cache from AsyncStorage
     alarmSettings.load();
+  }
+
+  /**
+   * Safe public initialization called during App component mounting
+   */
+  async initialize() {
+    try {
+      await this.setupNotificationChannel();
+    } catch (e) {
+      console.warn('[AlarmEngine] Safe initialization of notifications failed:', e);
+    }
   }
 
   // Subscribe UI components to state changes
