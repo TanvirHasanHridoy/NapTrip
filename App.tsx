@@ -1,0 +1,826 @@
+import React, { useEffect, useState } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  SafeAreaView,
+  StatusBar,
+  ActivityIndicator,
+  Platform,
+  ScrollView,
+  KeyboardAvoidingView,
+  Alert,
+} from 'react-native';
+import MapView, { Marker, Circle } from 'react-native-maps';
+import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
+
+import { Theme } from './src/theme/colors';
+import { AlarmEngine, TripState } from './src/services/alarmEngine';
+import { dbApi, DBStation, DBArrival } from './src/services/dbApi';
+import { StationSearch } from './src/components/StationSearch';
+import { AlarmOverlay } from './src/components/AlarmOverlay';
+import { SettingsModal } from './src/components/SettingsModal';
+
+export default function App() {
+  const [tripState, setTripState] = useState<TripState>(AlarmEngine.getState());
+  const [currentLocation, setCurrentLocation] = useState<Location.LocationObject | null>(null);
+  
+  // Selection workflow states
+  const [selectedStation, setSelectedStation] = useState<DBStation | null>(null);
+  const [upcomingArrivals, setUpcomingArrivals] = useState<DBArrival[]>([]);
+  const [loadingArrivals, setLoadingArrivals] = useState(false);
+  const [selectedArrival, setSelectedArrival] = useState<DBArrival | null>(null);
+
+  // Settings and Modals
+  const [showSettings, setShowSettings] = useState(false);
+  const [wakeUpRadius, setWakeUpRadius] = useState(2000); // in meters
+  const [lineFilter, setLineFilter] = useState('');
+
+
+  // 1. Subscribe to the AlarmEngine singleton state
+  useEffect(() => {
+    const unsubscribe = AlarmEngine.subscribe((state) => {
+      setTripState(state);
+    });
+    return unsubscribe;
+  }, []);
+
+  // 2. Fetch User location for initial map centering
+  useEffect(() => {
+    (async () => {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') return;
+      
+      const loc = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      });
+      setCurrentLocation(loc);
+
+      // Simple periodic foreground location updates for map tracking
+      const watcher = await Location.watchPositionAsync(
+        {
+          accuracy: Location.Accuracy.High,
+          distanceInterval: 10,
+        },
+        (newLoc) => {
+          setCurrentLocation(newLoc);
+          // Pipe current coordinates to alarm engine if trip is active
+          if (AlarmEngine.getState().isTripRunning) {
+            AlarmEngine.checkLocation(newLoc.coords.latitude, newLoc.coords.longitude);
+          }
+        }
+      );
+
+      return () => {
+        watcher.remove();
+      };
+    })();
+  }, []);
+
+  // 3. Fetch live arrivals once a station is selected
+  useEffect(() => {
+    if (selectedStation) {
+      setLoadingArrivals(true);
+      setUpcomingArrivals([]);
+      setSelectedArrival(null);
+      
+      // Only resolve VBB transit schedules if the OSM item is categorized as a stop/station
+      if (selectedStation.category === 'transit') {
+        dbApi.resolveHafasIdByName(selectedStation.name)
+          .then((hafasId) => {
+            if (hafasId) {
+              return dbApi.getStationArrivals(hafasId, 120);
+            }
+            return [];
+          })
+          .then((arrivals) => {
+            setUpcomingArrivals(arrivals);
+            setLoadingArrivals(false);
+          })
+          .catch((err) => {
+            console.warn('Failed to fetch VBB arrivals for selected stop:', err);
+            setLoadingArrivals(false);
+          });
+      } else {
+        setLoadingArrivals(false);
+      }
+    }
+  }, [selectedStation]);
+
+
+  const handleStartTrip = async () => {
+    if (!selectedStation) return;
+    
+    try {
+      // Determine arrival time
+      const arrivalTime = selectedArrival 
+        ? selectedArrival.plannedWhen 
+        : new Date(Date.now() + 30 * 60 * 1000).toISOString(); // fallback 30m
+
+      const finalLine = selectedArrival ? selectedArrival.line.name : lineFilter;
+
+      await AlarmEngine.startTrip(
+        selectedStation,
+        wakeUpRadius,
+        finalLine,
+        arrivalTime
+      );
+    } catch (err: any) {
+      console.warn('Failed to start sleep mode:', err);
+      Alert.alert(
+        'Permission Required',
+        err.message || 'Make sure to grant Location Permissions (set to "Always Allow" in iOS Settings) to enable background sleep alarms.',
+        [{ text: 'OK' }]
+      );
+    }
+  };
+
+  const handleStopTrip = () => {
+    AlarmEngine.stopTrip();
+    setSelectedStation(null);
+    setSelectedArrival(null);
+  };
+
+  const formatDistance = (meters: number | null): string => {
+    if (meters === null) return 'Calculating...';
+    if (meters >= 1000) {
+      return `${(meters / 1000).toFixed(1)} km`;
+    }
+    return `${meters} m`;
+  };
+
+  const formatDelay = (seconds: number): string => {
+    if (seconds <= 0) return 'On Time';
+    const mins = Math.round(seconds / 60);
+    return `+${mins} min Delay`;
+  };
+
+  const formatTime = (isoString: string | null): string => {
+    if (!isoString) return '--:--';
+    const date = new Date(isoString);
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  };
+
+  // Center coordinate calculation
+  const mapCenter = tripState.isTripRunning && tripState.destination
+    ? tripState.destination.location
+    : selectedStation
+      ? selectedStation.location
+      : currentLocation
+        ? currentLocation.coords
+        : { latitude: 52.520008, longitude: 13.404954 }; // Fallback Berlin Hbf
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="light-content" backgroundColor={Theme.colors.background} />
+
+      {/* Map Section */}
+      <MapView
+        style={styles.map}
+        initialRegion={{
+          latitude: mapCenter.latitude,
+          longitude: mapCenter.longitude,
+          latitudeDelta: 0.05,
+          longitudeDelta: 0.05,
+        }}
+        region={{
+          latitude: mapCenter.latitude,
+          longitude: mapCenter.longitude,
+          latitudeDelta: 0.04,
+          longitudeDelta: 0.04,
+        }}
+        customMapStyle={DARK_MAP_STYLE}
+        showsUserLocation
+      >
+        {/* Destination Station Marker */}
+        {(tripState.destination || selectedStation) && (
+          <>
+            <Marker
+              coordinate={(tripState.destination || selectedStation)!.location}
+              title={(tripState.destination || selectedStation)!.name}
+              description="Destination Station"
+            >
+              <View style={styles.markerContainer}>
+                <Ionicons name="train" size={20} color={Theme.colors.glowCyan} />
+              </View>
+            </Marker>
+
+            {/* Geofence circular overlay */}
+            <Circle
+              center={(tripState.destination || selectedStation)!.location}
+              radius={tripState.isTripRunning ? tripState.wakeUpRadiusMeters : wakeUpRadius}
+              fillColor="rgba(102, 252, 241, 0.08)"
+              strokeColor={Theme.colors.glowCyan}
+              strokeWidth={1.5}
+            />
+          </>
+        )}
+      </MapView>
+
+      {/* Interface Panel Overlay */}
+      <KeyboardAvoidingView
+        style={styles.uiContainer}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        pointerEvents="box-none"
+      >
+        
+        {/* Floating Top Header bar */}
+        <View style={styles.topHeader}>
+          <View>
+            <Text style={styles.brandTitle}>Naptrip</Text>
+            <Text style={styles.brandSubtitle}>Smart Commuter Alarms</Text>
+          </View>
+          <TouchableOpacity 
+            style={styles.settingsIcon} 
+            onPress={() => setShowSettings(true)}
+            activeOpacity={0.7}
+          >
+            <Ionicons name="options-outline" size={24} color={Theme.colors.glowCyan} />
+          </TouchableOpacity>
+        </View>
+
+        {/* Dynamic Card Area */}
+        <View style={styles.bottomCard}>
+
+          {/* STATE 1: ACTIVE TRIP IN PROGRESS */}
+          {tripState.isTripRunning ? (
+            <View style={styles.activePanel}>
+              
+              <View style={styles.activeHeader}>
+                <View style={styles.activeStatusDot} />
+                <Text style={styles.activeStatusText}>SLEEP MONITORING RUNNING</Text>
+              </View>
+
+              <Text style={styles.destinationName}>{tripState.destination?.name}</Text>
+              
+              <View style={styles.statGrid}>
+                
+                <View style={styles.statBox}>
+                  <Ionicons name="navigate-outline" size={16} color={Theme.colors.glowCyan} />
+                  <Text style={styles.statLabel}>Distance Remaining</Text>
+                  <Text style={styles.statVal}>{formatDistance(tripState.distanceToDestinationMeters)}</Text>
+                </View>
+
+                <View style={styles.statBox}>
+                  <Ionicons name="time-outline" size={16} color={Theme.colors.glowGreen} />
+                  <Text style={styles.statLabel}>Estimated Arrival</Text>
+                  <Text style={styles.statVal}>{formatTime(tripState.actualArrivalTime)}</Text>
+                </View>
+
+              </View>
+
+              <View style={styles.delayStatusRow}>
+                <Ionicons 
+                  name="alert-circle-outline" 
+                  size={16} 
+                  color={tripState.delaySeconds > 0 ? Theme.colors.glowOrange : Theme.colors.glowGreen} 
+                />
+                <Text style={[
+                  styles.delayText,
+                  { color: tripState.delaySeconds > 0 ? Theme.colors.glowOrange : Theme.colors.glowGreen }
+                ]}>
+                  DB Live: {formatDelay(tripState.delaySeconds)}
+                </Text>
+                {tripState.lineName ? (
+                  <Text style={styles.lineTag}>Line: {tripState.lineName}</Text>
+                ) : null}
+              </View>
+
+
+              <TouchableOpacity 
+                style={styles.abortBtn} 
+                onPress={handleStopTrip}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="power" size={18} color={Theme.colors.background} style={{ marginRight: 6 }} />
+                <Text style={styles.abortBtnText}>ABORT SLEEP MODE</Text>
+              </TouchableOpacity>
+
+            </View>
+          ) 
+          
+          /* STATE 2: STATION SELECTED - PRE-TRIP SELECTION SCREEN */
+          : selectedStation ? (
+            <View style={styles.selectionPanel}>
+              
+              <View style={styles.panelHeaderRow}>
+                <Text style={styles.selectionTitle}>Setup Destination</Text>
+                <TouchableOpacity onPress={() => setSelectedStation(null)}>
+                  <Text style={styles.cancelText}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.selectedStationName}>{selectedStation.name}</Text>
+
+              {/* Radius Detail Tag */}
+              <View style={styles.radiusRow}>
+                <Ionicons name="expand" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                <Text style={styles.radiusDetails}>Radius Trigger: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
+                <TouchableOpacity style={styles.radiusEditBtn} onPress={() => setShowSettings(true)}>
+                  <Text style={styles.radiusEditBtnText}>Edit</Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* Train List / Delayed Schedules for Station (Only shown for Transit Stops) */}
+              {selectedStation.category === 'transit' && (
+                <>
+                  <Text style={styles.listHeader}>Select Your Upcoming Train (for Delay Checks):</Text>
+                  
+                  <View style={styles.arrivalsContainer}>
+                    {loadingArrivals ? (
+                      <ActivityIndicator color={Theme.colors.glowCyan} style={{ padding: 20 }} />
+                    ) : upcomingArrivals.length === 0 ? (
+                      <Text style={styles.emptyArrivals}>No upcoming arrivals found. Start trip anyway?</Text>
+                    ) : (
+                      <ScrollView style={styles.arrivalsScroll} nestedScrollEnabled>
+                        {upcomingArrivals.map((arr, idx) => (
+                          <TouchableOpacity
+                            key={idx}
+                            style={[
+                              styles.arrivalItem,
+                              selectedArrival?.tripId === arr.tripId && styles.arrivalItemActive
+                            ]}
+                            onPress={() => setSelectedArrival(arr)}
+                          >
+                            <Ionicons 
+                              name="train-outline" 
+                              size={16} 
+                              color={selectedArrival?.tripId === arr.tripId ? Theme.colors.glowCyan : Theme.colors.textSecondary} 
+                              style={{ marginRight: 10 }}
+                            />
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.arrLineName}>{arr.line.name}</Text>
+                              <Text style={styles.arrProv}>from {arr.provenance}</Text>
+                            </View>
+                            <View style={{ alignItems: 'flex-end' }}>
+                              <Text style={styles.arrTime}>{formatTime(arr.plannedWhen)}</Text>
+                              {arr.delay ? (
+                                <Text style={styles.arrDelay}>{formatDelay(arr.delay)}</Text>
+                              ) : (
+                                <Text style={styles.arrOnTime}>On Time</Text>
+                              )}
+                            </View>
+                          </TouchableOpacity>
+                        ))}
+                      </ScrollView>
+                    )}
+                  </View>
+                </>
+              )}
+
+              <TouchableOpacity 
+                style={styles.startBtn} 
+                onPress={handleStartTrip}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="bed" size={20} color={Theme.colors.background} style={{ marginRight: 8 }} />
+                <Text style={styles.startBtnText}>START SLEEP MODE</Text>
+              </TouchableOpacity>
+
+            </View>
+          ) 
+          
+          /* STATE 3: IDLE TRIP - SEARCH STATION SCREEN */
+          : (
+            <View style={styles.idlePanel}>
+              
+              <Text style={styles.welcomeTitle}>Where are you sleeping to?</Text>
+              <Text style={styles.welcomeSubtitle}>We will alarm you louder than silent mode as you approach.</Text>
+
+              <View style={{ marginVertical: 10, zIndex: 100 }}>
+                <StationSearch 
+                  onSelectStation={setSelectedStation} 
+                  userCoords={currentLocation ? currentLocation.coords : null}
+                />
+              </View>
+
+              <View style={styles.quickSettingsRow}>
+                <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
+                  <Ionicons name="expand" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.quickConfigText}>Radius: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
+                  <Ionicons name="git-branch" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.quickConfigText}>
+                    Line: {lineFilter ? lineFilter : 'Any Train'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
+            </View>
+          )}
+
+        </View>
+
+      </KeyboardAvoidingView>
+
+      {/* Fullscreen ringing overlay */}
+      <AlarmOverlay
+        visible={tripState.isAlarmTriggered}
+        destinationName={tripState.destination?.name || ''}
+        onDismiss={() => AlarmEngine.dismissAlarm()}
+        onSnooze={() => AlarmEngine.snoozeAlarm()}
+      />
+
+      {/* Global Configuration settings */}
+      <SettingsModal
+        visible={showSettings}
+        onClose={() => setShowSettings(false)}
+        radius={wakeUpRadius}
+        onSaveRadius={setWakeUpRadius}
+        lineFilter={lineFilter}
+        onSaveLineFilter={setLineFilter}
+      />
+
+    </SafeAreaView>
+  );
+}
+
+// Minimalist custom Dark Map Style definition
+const DARK_MAP_STYLE = [
+  { "elementType": "geometry", "stylers": [{ "color": "#0b0c10" }] },
+  { "elementType": "labels.text.stroke", "stylers": [{ "color": "#0b0c10" }] },
+  { "elementType": "labels.text.fill", "stylers": [{ "color": "#8c949e" }] },
+  {
+    "featureType": "administrative.locality",
+    "elementType": "labels.text.fill",
+    "stylers": [{ "color": "#a8b5c4" }]
+  },
+  {
+    "featureType": "poi",
+    "elementType": "labels.text.fill",
+    "stylers": [{ "color": "#45a29e" }]
+  },
+  {
+    "featureType": "poi.park",
+    "elementType": "geometry",
+    "stylers": [{ "color": "#1b2d2f" }]
+  },
+  {
+    "featureType": "road",
+    "elementType": "geometry",
+    "stylers": [{ "color": "#1f2833" }]
+  },
+  {
+    "featureType": "road",
+    "elementType": "geometry.stroke",
+    "stylers": [{ "color": "#2c3539" }]
+  },
+  {
+    "featureType": "road",
+    "elementType": "labels.text.fill",
+    "stylers": [{ "color": "#7a8795" }]
+  },
+  {
+    "featureType": "transit",
+    "elementType": "geometry",
+    "stylers": [{ "color": "#1f2833" }]
+  },
+  {
+    "featureType": "transit.station",
+    "elementType": "labels.text.fill",
+    "stylers": [{ "color": "#66fcf1" }]
+  },
+  {
+    "featureType": "water",
+    "elementType": "geometry",
+    "stylers": [{ "color": "#000000" }]
+  }
+];
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: Theme.colors.background,
+  },
+  map: {
+    flex: 1,
+  },
+  markerContainer: {
+    backgroundColor: Theme.colors.background,
+    borderWidth: 2,
+    borderColor: Theme.colors.glowCyan,
+    borderRadius: 20,
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Theme.glowShadow(Theme.colors.glowCyan),
+  },
+  uiContainer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: 'space-between',
+    padding: 16,
+    pointerEvents: 'box-none',
+  },
+  topHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: 'rgba(31, 40, 51, 0.85)',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    marginTop: Platform.OS === 'android' ? 30 : 10,
+    pointerEvents: 'auto',
+  },
+  brandTitle: {
+    color: Theme.colors.glowCyan,
+    fontSize: 20,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  brandSubtitle: {
+    color: Theme.colors.textSecondary,
+    fontSize: 10,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  settingsIcon: {
+    padding: 6,
+    backgroundColor: 'rgba(255,255,255,0.05)',
+    borderRadius: 10,
+  },
+  bottomCard: {
+    backgroundColor: 'rgba(31, 40, 51, 0.95)',
+    borderRadius: 24,
+    borderWidth: 1.5,
+    borderColor: Theme.colors.border,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.5,
+    shadowRadius: 16,
+    elevation: 10,
+    pointerEvents: 'auto',
+    marginBottom: Platform.OS === 'ios' ? 10 : 0,
+  },
+  // STATE 1 styles
+  activePanel: {
+    width: '100%',
+  },
+  activeHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  activeStatusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: Theme.colors.glowGreen,
+    marginRight: 6,
+    ...Theme.glowShadow(Theme.colors.glowGreen),
+  },
+  activeStatusText: {
+    color: Theme.colors.glowGreen,
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  destinationName: {
+    color: Theme.colors.textPrimary,
+    fontSize: 22,
+    fontWeight: '800',
+    marginBottom: 16,
+  },
+  statGrid: {
+    flexDirection: 'row',
+    gap: 12,
+    marginBottom: 16,
+  },
+  statBox: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.2)',
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    borderRadius: 14,
+    padding: 12,
+  },
+  statLabel: {
+    color: Theme.colors.textSecondary,
+    fontSize: 10,
+    fontWeight: '500',
+    marginTop: 6,
+  },
+  statVal: {
+    color: Theme.colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '800',
+    marginTop: 4,
+  },
+  delayStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(0,0,0,0.15)',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    marginBottom: 16,
+  },
+  delayText: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginLeft: 6,
+    flex: 1,
+  },
+  lineTag: {
+    color: Theme.colors.glowCyan,
+    fontSize: 11,
+    fontWeight: '800',
+    backgroundColor: 'rgba(102, 252, 241, 0.1)',
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+  },
+  abortBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Theme.colors.glowOrange,
+    borderRadius: 14,
+    height: 50,
+    ...Theme.glowShadow(Theme.colors.glowOrange),
+  },
+  abortBtnText: {
+    color: Theme.colors.background,
+    fontSize: 14,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  // STATE 2 styles
+  selectionPanel: {
+    width: '100%',
+  },
+  panelHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  selectionTitle: {
+    color: Theme.colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  cancelText: {
+    color: Theme.colors.glowOrange,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  selectedStationName: {
+    color: Theme.colors.textPrimary,
+    fontSize: 22,
+    fontWeight: '800',
+    marginBottom: 10,
+  },
+  radiusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  radiusDetails: {
+    color: Theme.colors.glowCyan,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  radiusEditBtn: {
+    marginLeft: 10,
+    backgroundColor: 'rgba(102, 252, 241, 0.1)',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  radiusEditBtnText: {
+    color: Theme.colors.glowCyan,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  listHeader: {
+    color: Theme.colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+    marginBottom: 8,
+  },
+  arrivalsContainer: {
+    height: 160,
+    backgroundColor: 'rgba(0,0,0,0.25)',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    padding: 8,
+    marginBottom: 16,
+  },
+  arrivalsScroll: {
+    flex: 1,
+  },
+  emptyArrivals: {
+    color: Theme.colors.textSecondary,
+    fontSize: 12,
+    textAlign: 'center',
+    padding: 20,
+  },
+  arrivalItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.02)',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 6,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  arrivalItemActive: {
+    borderColor: Theme.colors.glowCyan,
+    backgroundColor: 'rgba(102, 252, 241, 0.05)',
+  },
+  arrLineName: {
+    color: Theme.colors.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  arrProv: {
+    color: Theme.colors.textSecondary,
+    fontSize: 10,
+    marginTop: 2,
+  },
+  arrTime: {
+    color: Theme.colors.textPrimary,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  arrDelay: {
+    color: Theme.colors.glowOrange,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  arrOnTime: {
+    color: Theme.colors.glowGreen,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
+  },
+  startBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Theme.colors.glowCyan,
+    borderRadius: 14,
+    height: 52,
+    ...Theme.glowShadow(Theme.colors.glowCyan),
+  },
+  startBtnText: {
+    color: Theme.colors.background,
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  // STATE 3 styles
+  idlePanel: {
+    width: '100%',
+  },
+  welcomeTitle: {
+    color: Theme.colors.textPrimary,
+    fontSize: 20,
+    fontWeight: '900',
+    marginBottom: 4,
+  },
+  welcomeSubtitle: {
+    color: Theme.colors.textSecondary,
+    fontSize: 11,
+    lineHeight: 16,
+    marginBottom: 16,
+  },
+  quickSettingsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 12,
+  },
+  quickConfigBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.03)',
+    borderWidth: 1,
+    borderColor: Theme.colors.border,
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  quickConfigText: {
+    color: Theme.colors.textPrimary,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+});
