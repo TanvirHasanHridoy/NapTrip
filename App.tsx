@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -40,6 +40,26 @@ export default function App() {
   // Interactive map pin-drop and POI click states
   const [tempMapPin, setTempMapPin] = useState<DBStation | null>(null);
   const [resolvingMapPin, setResolvingMapPin] = useState(false);
+
+  // Map reference and smooth re-center handler
+  const mapRef = useRef<MapView | null>(null);
+
+  const handleRecenter = () => {
+    if (currentLocation && mapRef.current) {
+      mapRef.current.animateToRegion({
+        latitude: currentLocation.coords.latitude,
+        longitude: currentLocation.coords.longitude,
+        latitudeDelta: 0.015,
+        longitudeDelta: 0.015,
+      }, 1000);
+    } else {
+      Alert.alert(
+        'GPS Signal Acquiring',
+        'Acquiring your current GPS coordinates. Please ensure Location Services are enabled on your device.',
+        [{ text: 'OK' }]
+      );
+    }
+  };
 
   // Settings and Modals
   const [showSettings, setShowSettings] = useState(false);
@@ -323,6 +343,8 @@ export default function App() {
 
       {/* Map Section */}
       <MapView
+        ref={mapRef}
+        showsMyLocationButton={false}
         style={styles.map}
         initialRegion={{
           latitude: mapCenter.latitude,
@@ -492,6 +514,16 @@ export default function App() {
             activeOpacity={0.7}
           >
             <Ionicons name="options-outline" size={24} color={Theme.colors.glowCyan} />
+          </TouchableOpacity>
+        </View>
+        {/* Floating Locate/GPS Button */}
+        <View style={styles.floatingButtonContainer}>
+          <TouchableOpacity
+            style={styles.locateButton}
+            onPress={handleRecenter}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="navigate" size={20} color={Theme.colors.glowCyan} />
           </TouchableOpacity>
         </View>
 
@@ -1467,5 +1499,22 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: Theme.colors.glowCyan,
     position: 'absolute',
+  },
+  floatingButtonContainer: {
+    alignSelf: 'flex-end',
+    marginRight: 16,
+    marginBottom: 12,
+    pointerEvents: 'auto',
+  },
+  locateButton: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(31, 40, 51, 0.9)',
+    borderWidth: 1.5,
+    borderColor: Theme.colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Theme.glowShadow(Theme.colors.glowCyan),
   },
 });
