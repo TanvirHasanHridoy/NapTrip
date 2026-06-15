@@ -11,14 +11,14 @@ import {
   Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { Theme } from '../theme/colors';
+import { useTheme } from '../theme/ThemeContext';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 interface OnboardingSlide {
   id: string;
   icon: keyof typeof Ionicons.glyphMap;
-  iconColor: string;
+  colorType: 'glowCyan' | 'glowGreen';
   title: string;
   subtitle: string;
   bullets: string[];
@@ -28,7 +28,7 @@ const SLIDES: OnboardingSlide[] = [
   {
     id: 'welcome',
     icon: 'bed-outline',
-    iconColor: Theme.colors.glowCyan,
+    colorType: 'glowCyan',
     title: 'Sleep Better on Transit',
     subtitle: 'Naptrip wakes you up before you miss your stop — even on silent mode.',
     bullets: [
@@ -40,7 +40,7 @@ const SLIDES: OnboardingSlide[] = [
   {
     id: 'permissions',
     icon: 'location-outline',
-    iconColor: Theme.colors.glowGreen,
+    colorType: 'glowGreen',
     title: 'One Permission Needed',
     subtitle: 'Naptrip only needs your location to calculate when you\'re close to your stop.',
     bullets: [
@@ -52,7 +52,7 @@ const SLIDES: OnboardingSlide[] = [
   {
     id: 'howto',
     icon: 'navigate-circle-outline',
-    iconColor: Theme.colors.glowCyan,
+    colorType: 'glowCyan',
     title: 'How It Works',
     subtitle: 'Three simple steps to a stress-free commute.',
     bullets: [
@@ -69,6 +69,9 @@ interface OnboardingModalProps {
 }
 
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onComplete }) => {
+  const { colors, isDark, glowShadow } = useTheme();
+  const styles = getStyles(colors, isDark, glowShadow);
+
   const [activeIndex, setActiveIndex] = useState(0);
   const flatListRef = useRef<FlatList>(null);
   const scrollX = useRef(new Animated.Value(0)).current;
@@ -85,26 +88,29 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
 
   const isLast = activeIndex === SLIDES.length - 1;
 
-  const renderSlide = ({ item }: { item: OnboardingSlide }) => (
-    <View style={styles.slide}>
-      {/* Icon circle */}
-      <View style={[styles.iconCircle, { borderColor: item.iconColor, shadowColor: item.iconColor }]}>
-        <Ionicons name={item.icon} size={52} color={item.iconColor} />
-      </View>
+  const renderSlide = ({ item }: { item: OnboardingSlide }) => {
+    const iconColor = colors[item.colorType];
+    return (
+      <View style={styles.slide}>
+        {/* Icon circle */}
+        <View style={[styles.iconCircle, { borderColor: iconColor, shadowColor: iconColor }]}>
+          <Ionicons name={item.icon} size={52} color={iconColor} />
+        </View>
 
-      <Text style={styles.title}>{item.title}</Text>
-      <Text style={styles.subtitle}>{item.subtitle}</Text>
+        <Text style={styles.title}>{item.title}</Text>
+        <Text style={styles.subtitle}>{item.subtitle}</Text>
 
-      <View style={styles.bulletsContainer}>
-        {item.bullets.map((bullet, i) => (
-          <View key={i} style={styles.bulletRow}>
-            <View style={[styles.bulletDot, { backgroundColor: item.iconColor }]} />
-            <Text style={styles.bulletText}>{bullet}</Text>
-          </View>
-        ))}
+        <View style={styles.bulletsContainer}>
+          {item.bullets.map((bullet, i) => (
+            <View key={i} style={styles.bulletRow}>
+              <View style={[styles.bulletDot, { backgroundColor: iconColor }]} />
+              <Text style={styles.bulletText}>{bullet}</Text>
+            </View>
+          ))}
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
 
   return (
     <Modal visible={visible} animationType="fade" statusBarTranslucent>
@@ -161,7 +167,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
                       width: dotWidth,
                       opacity,
                       backgroundColor:
-                        i === activeIndex ? Theme.colors.glowCyan : Theme.colors.muted,
+                        i === activeIndex ? colors.glowCyan : colors.muted,
                     },
                   ]}
                 />
@@ -180,7 +186,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
                 <Ionicons
                   name="checkmark-circle-outline"
                   size={20}
-                  color={Theme.colors.background}
+                  color={colors.background}
                   style={{ marginRight: 8 }}
                 />
                 <Text style={styles.ctaBtnText}>GET STARTED</Text>
@@ -191,7 +197,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
                 <Ionicons
                   name="arrow-forward"
                   size={18}
-                  color={Theme.colors.background}
+                  color={colors.background}
                   style={{ marginLeft: 8 }}
                 />
               </>
@@ -204,10 +210,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ visible, onCom
   );
 };
 
-const styles = StyleSheet.create({
+const getStyles = (colors: any, isDark: boolean, glowShadow: any) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: Theme.colors.background,
+    backgroundColor: colors.background,
     paddingTop: Platform.OS === 'ios' ? 60 : 40,
   },
   flatList: {
@@ -221,10 +227,10 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     paddingHorizontal: 12,
     borderRadius: 20,
-    backgroundColor: 'rgba(255,255,255,0.06)',
+    backgroundColor: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)',
   },
   skipText: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     fontWeight: '600',
   },
@@ -241,17 +247,17 @@ const styles = StyleSheet.create({
     height: 120,
     borderRadius: 60,
     borderWidth: 2,
-    backgroundColor: 'rgba(102, 252, 241, 0.05)',
+    backgroundColor: colors.glowCyan + '0D', // 5% opacity
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 36,
     shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.6,
+    shadowOpacity: isDark ? 0.6 : 0.15,
     shadowRadius: 20,
     elevation: 10,
   },
   title: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 26,
     fontWeight: '900',
     textAlign: 'center',
@@ -259,7 +265,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
   },
   subtitle: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 15,
     textAlign: 'center',
     lineHeight: 22,
@@ -283,7 +289,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   bulletText: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
     fontWeight: '500',
     lineHeight: 20,
@@ -311,15 +317,15 @@ const styles = StyleSheet.create({
     width: '100%',
     height: 54,
     borderRadius: 16,
-    backgroundColor: Theme.colors.glowCyan,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
+    backgroundColor: colors.glowCyan,
+    ...glowShadow(colors.glowCyan),
   },
   ctaBtnFinal: {
-    backgroundColor: Theme.colors.glowGreen,
-    ...Theme.glowShadow(Theme.colors.glowGreen),
+    backgroundColor: colors.glowGreen,
+    ...glowShadow(colors.glowGreen),
   },
   ctaBtnText: {
-    color: Theme.colors.background,
+    color: isDark ? colors.background : '#FFFFFF',
     fontSize: 15,
     fontWeight: '900',
     letterSpacing: 0.8,

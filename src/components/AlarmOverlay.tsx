@@ -9,8 +9,7 @@ import {
   Easing,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { AlarmEngine } from '../services/alarmEngine';
-import { Theme } from '../theme/colors';
+import { useTheme } from '../theme/ThemeContext';
 
 interface AlarmOverlayProps {
   visible: boolean;
@@ -25,6 +24,9 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
   onDismiss,
   onSnooze,
 }) => {
+  const { colors, glowShadow } = useTheme();
+  const styles = getStyles(colors, glowShadow);
+
   const flashAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
@@ -74,7 +76,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
   // Compute interpolated flash color
   const flashBackgroundColor = flashAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [Theme.colors.background, 'rgba(255, 61, 0, 0.45)'],
+    outputRange: [colors.background, 'rgba(255, 61, 0, 0.45)'],
   });
 
   return (
@@ -95,7 +97,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
           <Animated.View style={[styles.iconContainer, { transform: [{ scale: pulseAnim }] }]}>
             <View style={styles.iconCircleOuter}>
               <View style={styles.iconCircleInner}>
-                <Ionicons name="alarm" size={70} color={Theme.colors.glowOrange} />
+                <Ionicons name="alarm" size={70} color={colors.glowOrange} />
               </View>
             </View>
           </Animated.View>
@@ -106,7 +108,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
 
           {/* Destination Card */}
           <View style={styles.stationCard}>
-            <Ionicons name="train" size={24} color={Theme.colors.glowCyan} style={styles.stationIcon} />
+            <Ionicons name="train" size={24} color={colors.glowCyan} style={styles.stationIcon} />
             <Text style={styles.stationName} numberOfLines={2}>
               {destinationName || 'Your Destination'}
             </Text>
@@ -121,7 +123,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
               onPress={onSnooze}
               activeOpacity={0.8}
             >
-              <Ionicons name="alarm-outline" size={20} color={Theme.colors.textPrimary} style={styles.btnIcon} />
+              <Ionicons name="alarm-outline" size={20} color={colors.textPrimary} style={styles.btnIcon} />
               <Text style={styles.snoozeText}>SNOOZE (5 Min)</Text>
             </TouchableOpacity>
 
@@ -131,7 +133,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
               onPress={onDismiss}
               activeOpacity={0.85}
             >
-              <Ionicons name="checkbox-outline" size={22} color={Theme.colors.background} style={styles.btnIcon} />
+              <Ionicons name="checkbox-outline" size={22} color={colors.background} style={styles.btnIcon} />
               <Text style={styles.dismissText}>DISMISS ALARM</Text>
             </TouchableOpacity>
             
@@ -143,7 +145,7 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
   );
 };
 
-const styles = StyleSheet.create({
+const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   container: {
     flex: 1,
     alignItems: 'center',
@@ -156,7 +158,7 @@ const styles = StyleSheet.create({
     width: 300,
     height: 300,
     borderRadius: 150,
-    backgroundColor: Theme.colors.glowOrange,
+    backgroundColor: colors.glowOrange,
     opacity: 0.15,
     filter: 'blur(50px)',
   },
@@ -186,10 +188,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderWidth: 1,
     borderColor: 'rgba(255, 61, 0, 0.4)',
-    ...Theme.glowShadow(Theme.colors.glowOrange),
+    ...glowShadow(colors.glowOrange),
   },
   title: {
-    color: Theme.colors.glowOrange,
+    color: colors.glowOrange,
     fontSize: 32,
     fontWeight: '900',
     letterSpacing: 2,
@@ -200,7 +202,7 @@ const styles = StyleSheet.create({
     textShadowRadius: 10,
   },
   subtitle: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 15,
     fontWeight: '500',
     textAlign: 'center',
@@ -211,21 +213,21 @@ const styles = StyleSheet.create({
   stationCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(31, 40, 51, 0.8)',
+    backgroundColor: colors.cardBg,
     borderWidth: 1.5,
-    borderColor: 'rgba(102, 252, 241, 0.3)',
+    borderColor: colors.glowCyan + '4D', // 30% opacity
     borderRadius: 20,
     paddingVertical: 20,
     paddingHorizontal: 24,
     width: '100%',
     marginBottom: 50,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
+    ...glowShadow(colors.glowCyan),
   },
   stationIcon: {
     marginRight: 16,
   },
   stationName: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 20,
     fontWeight: '700',
     flex: 1,
@@ -240,12 +242,12 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: 'rgba(255,255,255,0.08)',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderColor: colors.border,
     borderRadius: 16,
     height: 56,
   },
   snoozeText: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 16,
     fontWeight: '700',
   },
@@ -253,13 +255,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: Theme.colors.glowCyan,
+    backgroundColor: colors.glowCyan,
     borderRadius: 16,
     height: 60,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
+    ...glowShadow(colors.glowCyan),
   },
   dismissText: {
-    color: Theme.colors.background,
+    color: colors.background,
     fontSize: 18,
     fontWeight: '900',
     letterSpacing: 0.5,

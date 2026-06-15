@@ -1,10 +1,45 @@
-import { Platform, Vibration } from 'react-native';
+import { Platform, Vibration, Alert } from 'react-native';
 import { Audio } from 'expo-av';
 import { Asset } from 'expo-asset';
 import * as Notifications from 'expo-notifications';
 import * as Location from 'expo-location';
 import { DBStation, dbApi } from './dbApi';
 import { alarmSettings } from './alarmSettings';
+
+export interface SleepSoundOption {
+  id: string;
+  label: string;
+  emoji: string;
+  url: string;
+}
+
+export const SLEEP_SOUND_OPTIONS: SleepSoundOption[] = [
+  {
+    id: 'rain',
+    label: 'Gentle Rain',
+    emoji: '🌧️',
+    url: 'https://www.soundjay.com/nature/sounds/rain-07.mp3',
+  },
+  {
+    id: 'ocean',
+    label: 'Ocean Waves',
+    emoji: '🌊',
+    url: 'https://www.soundjay.com/nature/sounds/ocean-wave-1.mp3',
+  },
+  {
+    id: 'white_noise',
+    label: 'White Noise',
+    emoji: '💤',
+    url: 'https://www.soundjay.com/misc/sounds/fume-extractor-1.mp3',
+  },
+];
+
+
+/** How the current distanceToDestinationMeters figure was derived */
+export type DistanceMethod = 'stops' | 'schedule' | 'haversine' | null;
+
+/** Auto-detected or inferred transport mode for the trip */
+export type TransportMode = 'transit' | 'car' | null;
 
 export interface TripState {
   destination: DBStation | null;
@@ -25,6 +60,22 @@ export interface TripState {
   isSnoozed: boolean;
   isGpsSignalWeak: boolean;
   lastLocationUpdateTime: number | null;
+
+  // --- Smart Distance Fields ---
+  /** Auto-detected transport mode for this trip */
+  transportMode: TransportMode;
+  /** Number of stops remaining before the destination (transit only, HAFAS data) */
+  stopsToDestination: number | null;
+  /** How the current distanceToDestinationMeters figure was derived */
+  distanceMethod: DistanceMethod;
+  /** The HAFAS tripId of the selected arrival, used for stop-sequence lookups */
+  activeTripId: string | null;
+  /** Full list of stop sequence points for the trip route polyline */
+  routePoints: Array<{ latitude: number; longitude: number; name?: string; stationId?: string }> | null;
+  /** Full list of stop sequence points for intermediate transit stop indicators */
+  transitStops: Array<{ latitude: number; longitude: number; name: string; stationId: string }> | null;
+  activeSleepSoundId: string | null;
+  isSleepSoundLoading: boolean;
 }
 
 export type TripStateListener = (state: TripState) => void;
@@ -46,10 +97,19 @@ class AlarmEngineSingleton {
     isSnoozed: false,
     isGpsSignalWeak: false,
     lastLocationUpdateTime: null,
+    transportMode: null,
+    stopsToDestination: null,
+    distanceMethod: null,
+    activeTripId: null,
+    routePoints: null,
+    transitStops: null,
+    activeSleepSoundId: null,
+    isSleepSoundLoading: false,
   };
 
   private listeners: Set<TripStateListener> = new Set();
   private soundObject: Audio.Sound | null = null;
+  private sleepSoundObject: Audio.Sound | null = null;
   private delayPollInterval: any = null;
   private snoozeTimer: any = null;
   private escalationInterval: any = null;
@@ -149,7 +209,8 @@ class AlarmEngineSingleton {
     destination: DBStation,
     radiusMeters: number,
     lineName: string,
-    plannedArrival: string
+    plannedArrival: string,
+    tripId?: string,
   ) {
     if (this.state.isTripRunning) {
       await this.stopTrip();
@@ -185,6 +246,11 @@ class AlarmEngineSingleton {
       }
     }
 
+    // Auto-detect transport mode from destination category:
+    // transit stop → transit mode, address/POI → car passenger mode
+    const transportMode: TransportMode =
+      destination.category === 'transit' ? 'transit' : 'car';
+
     this.state = {
       destination,
       wakeUpRadiusMeters: radiusMeters,
@@ -201,21 +267,76 @@ class AlarmEngineSingleton {
       isSnoozed: false,
       isGpsSignalWeak: false,
       lastLocationUpdateTime: Date.now(),
+      transportMode,
+      stopsToDestination: null,
+      distanceMethod: null,
+      activeTripId: tripId ?? null,
+      routePoints: null,
+      transitStops: null,
+      activeSleepSoundId: null,
+      isSleepSoundLoading: false,
     };
     this.notify();
 
+    // Fetch routing coordinates asynchronously to prevent blocking the UI
+    (async () => {
+      try {
+        // Fetch OSRM road coordinates for both transit and car modes to draw actual road polyline
+        const currentLoc = await Location.getLastKnownPositionAsync() || await Location.getCurrentPositionAsync();
+        if (currentLoc) {
+          const points = await dbApi.getCarRoute(
+            currentLoc.coords.latitude,
+            currentLoc.coords.longitude,
+            destination.location.latitude,
+            destination.location.longitude
+          );
+          if (points.length > 0) {
+            this.state.routePoints = points;
+            this.notify();
+          }
+        }
+
+        // For transit mode, also fetch station stop sequence in parallel for intermediate circles
+        if (transportMode === 'transit' && (tripId || this.state.activeTripId)) {
+          const tId = tripId || this.state.activeTripId || '';
+          const stops = await dbApi.getTripStops(tId);
+          if (stops.length > 0) {
+            const pts = stops
+              .filter(s => s.location)
+              .map(s => ({
+                latitude: s.location!.latitude,
+                longitude: s.location!.longitude,
+                name: s.name,
+                stationId: s.stationId,
+              }));
+            if (pts.length > 0) {
+              this.state.transitStops = pts;
+              this.notify();
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[AlarmEngine] Failed to fetch initial route geometry:', e);
+      }
+    })();
+
     // Start background location updates (Task registered in backgroundTasks.ts)
     try {
-      await Location.startLocationUpdatesAsync('BACKGROUND_LOCATION_WAKEUP_TASK', {
-        accuracy: Location.Accuracy.High,
-        distanceInterval: 10, // Update every 10 meters
-        deferredUpdatesInterval: 5000, // or 5 seconds
-        foregroundService: {
-          notificationTitle: 'Naptrip Active Trip',
-          notificationBody: `Monitoring journey to ${destination.name}...`,
-          notificationColor: '#45A29E',
-        },
-      });
+      const isBgAvailable = await Location.isBackgroundLocationAvailableAsync();
+      if (isBgAvailable) {
+        await Location.startLocationUpdatesAsync('BACKGROUND_LOCATION_WAKEUP_TASK', {
+          accuracy: Location.Accuracy.High,
+          distanceInterval: 10, // Update every 10 meters
+          deferredUpdatesInterval: 5000, // or 5 seconds
+          foregroundService: {
+            notificationTitle: 'Naptrip Active Trip',
+            notificationBody: `Monitoring journey to ${destination.name}...`,
+            notificationColor: '#45A29E',
+          },
+        });
+      } else {
+        console.warn('[AlarmEngine] Background location updates are not available in this environment (e.g. Expo Go on iOS).');
+      }
     } catch (e) {
       console.warn('Background location updates not supported or configured (expected in Expo Go):', e);
       // Fallback: request simple location watcher if startLocationUpdatesAsync fails
@@ -256,10 +377,17 @@ class AlarmEngineSingleton {
     this.state.startingDistanceMeters = null;
     this.state.currentSpeedMps = null;
     this.state.currentCoords = null;
+    this.state.transportMode = null;
+    this.state.stopsToDestination = null;
+    this.state.distanceMethod = null;
+    this.state.activeTripId = null;
+    this.state.routePoints = null;
+    this.state.transitStops = null;
     this.notify();
 
     // Stop audio & vibration
     await this.stopAudioAndVibration();
+    await this.stopSleepSound(0);
 
     // Stop location updates
     try {
@@ -287,20 +415,26 @@ class AlarmEngineSingleton {
   }
 
   /**
-   * Checks current device coordinates against destination to trigger alarm
+   * Checks current device coordinates against destination to trigger alarm.
+   * Applies mode-specific Haversine multiplier:
+   *   transit → ×1.2 (routes curve ~20% more than straight line)
+   *   car     → ×1.35 (road networks add ~35% vs crow-fly distance)
    */
   checkLocation(latitude: number, longitude: number, speedMps?: number | null) {
     if (!this.state.isTripRunning || !this.state.destination || this.state.isAlarmTriggered) return;
 
     const dest = this.state.destination.location;
-    const distance = this.calculateDistance(
+    const rawDistance = this.calculateDistance(
       latitude,
       longitude,
       dest.latitude,
       dest.longitude
     );
 
-    const roundedDistance = Math.round(distance);
+    // Apply per-mode correction multiplier
+    const multiplier = this.state.transportMode === 'car' ? 1.35 : 1.2;
+    const correctedDistance = rawDistance * multiplier;
+    const roundedDistance = Math.round(correctedDistance);
 
     // Capture the starting distance once on the first valid location update
     if (this.state.startingDistanceMeters === null && roundedDistance > 0) {
@@ -308,6 +442,10 @@ class AlarmEngineSingleton {
     }
 
     this.state.distanceToDestinationMeters = roundedDistance;
+    // Only set distanceMethod here if stops haven't already been resolved
+    if (this.state.distanceMethod !== 'stops' && this.state.distanceMethod !== 'schedule') {
+      this.state.distanceMethod = 'haversine';
+    }
     this.state.currentCoords = { latitude, longitude };
     this.state.isGpsSignalWeak = false;
     this.state.lastLocationUpdateTime = Date.now();
@@ -319,8 +457,9 @@ class AlarmEngineSingleton {
 
     this.notify();
 
-    // Geofence Trigger Condition: sound the alarm when inside the chosen wake-up radius
-    if (distance <= this.state.wakeUpRadiusMeters && !this.state.isSnoozed) {
+    // Geofence Trigger Condition: use raw Haversine distance for the physical radius check
+    // (the corrected distance is for display only — the geofence circle on the map is still Haversine-based)
+    if (rawDistance <= this.state.wakeUpRadiusMeters && !this.state.isSnoozed) {
       this.triggerAlarm('Entered Target Wakeup Radius');
     }
   }
@@ -332,6 +471,9 @@ class AlarmEngineSingleton {
     if (this.state.isAlarmTriggered) return;
 
     console.log(`[ALARM ENGINE] 🚨 triggerAlarm() TRIGGERED! Reason: "${reason}"`);
+
+    // Fade out sleep sound asynchronously to transition smoothly to alarm
+    this.stopSleepSound(1500).catch(err => console.warn('Fade out sleep sound failed:', err));
 
     this.state.isAlarmTriggered = true;
     this.state.isSnoozed = false;
@@ -515,6 +657,31 @@ class AlarmEngineSingleton {
       const actualTime = new Date(plannedTime.getTime() + delay * 1000);
 
       this.state.actualArrivalTime = actualTime.toISOString();
+
+      // --- Stop-count update (piggybacked on delay poll, no extra API budget) ---
+      // Use the activeTripId if stored, otherwise fall back to the matched arrival's tripId
+      const tripId = this.state.activeTripId || matchingArrival.tripId;
+      if (tripId && this.state.transportMode === 'transit') {
+        const stops = await this.calculateStopsRemaining(tripId, dest.name);
+        if (stops !== null) {
+          this.state.stopsToDestination = stops;
+          this.state.distanceMethod = 'stops';
+        } else if (this.state.distanceMethod !== 'haversine') {
+          // Fall back to schedule-based time remaining as secondary signal
+          const timeRemainingMs = actualTime.getTime() - Date.now();
+          if (timeRemainingMs > 0) {
+            this.state.stopsToDestination = null;
+            this.state.distanceMethod = 'schedule';
+          }
+        }
+      } else if (this.state.transportMode === 'transit' && this.state.distanceMethod !== 'stops') {
+        // No tripId available but we have schedule data → use time-based fallback
+        const timeRemainingMs = actualTime.getTime() - Date.now();
+        if (timeRemainingMs > 0) {
+          this.state.distanceMethod = 'schedule';
+        }
+      }
+
       this.notify();
 
       // HYBRID FALLBACK CHECK
@@ -534,6 +701,122 @@ class AlarmEngineSingleton {
         );
       }
     }
+  }
+
+  /**
+   * Calculates how many stops remain before the destination on a given HAFAS trip.
+   * Walks the trip's stopover sequence, finds stops whose departure time is in the future
+   * (i.e., not yet passed), then counts from the first future stop up to and including
+   * the destination stop.
+   *
+   * Returns null if stop data is unavailable or the destination can't be matched.
+   */
+  private async calculateStopsRemaining(
+    tripId: string,
+    destinationName: string,
+  ): Promise<number | null> {
+    try {
+      const stops = await dbApi.getTripStops(tripId);
+      if (!stops || stops.length === 0) return null;
+
+      const now = Date.now();
+      const destNameLower = destinationName.toLowerCase();
+
+      // Find the index of our destination stop
+      const destIndex = stops.findIndex((s) =>
+        s.name.toLowerCase().includes(destNameLower) ||
+        destNameLower.includes(s.name.toLowerCase())
+      );
+      if (destIndex === -1) return null;
+
+      // Find the first stop that hasn't departed yet (its planned departure is in the future)
+      // This represents where the train currently is / next stop
+      const firstFutureIndex = stops.findIndex((s, i) => {
+        if (i >= destIndex) return false; // Don't look past destination
+        const dep = s.plannedDeparture ? new Date(s.plannedDeparture).getTime() : null;
+        return dep !== null && dep > now;
+      });
+
+      if (firstFutureIndex === -1) {
+        // All intermediate stops may have already been passed, or the train is at/near dest
+        // Check if destination stop itself is still upcoming
+        const destArr = stops[destIndex].plannedArrival;
+        if (destArr && new Date(destArr).getTime() > now) {
+          return 1; // Just the destination stop left
+        }
+        return 0; // Already arrived
+      }
+
+      // Count = destination index - first future index (inclusive of destination)
+      return destIndex - firstFutureIndex + 1;
+    } catch (e) {
+      console.warn('[AlarmEngine] calculateStopsRemaining failed:', e);
+      return null;
+    }
+  }
+
+  async playSleepSound(soundId: string) {
+    // Stop current sleep sound if any
+    await this.stopSleepSound(0);
+
+    this.state.isSleepSoundLoading = true;
+    this.state.activeSleepSoundId = soundId;
+    this.notify();
+
+    const option = SLEEP_SOUND_OPTIONS.find((s) => s.id === soundId);
+    if (!option) {
+      this.state.isSleepSoundLoading = false;
+      this.state.activeSleepSoundId = null;
+      this.notify();
+      return;
+    }
+
+    try {
+      await this.configureAudioSession();
+      const { sound } = await Audio.Sound.createAsync(
+        { uri: option.url },
+        { shouldPlay: true, isLooping: true, volume: 0.4 }
+      );
+      this.sleepSoundObject = sound;
+      this.state.isSleepSoundLoading = false;
+      this.notify();
+    } catch (e) {
+      console.warn('[AlarmEngine] Failed to play sleep sound:', e);
+      this.state.isSleepSoundLoading = false;
+      this.state.activeSleepSoundId = null;
+      this.notify();
+      Alert.alert('Playback Error', 'Unable to stream ambient sleep sound. Please verify your internet connection.');
+    }
+  }
+
+  async stopSleepSound(fadeMs = 1500) {
+    if (this.sleepSoundObject) {
+      const sound = this.sleepSoundObject;
+      this.sleepSoundObject = null; // Clear reference immediately
+
+      try {
+        if (fadeMs > 0) {
+          const steps = 10;
+          const stepTime = fadeMs / steps;
+          let currentVol = 0.4;
+          for (let i = 0; i < steps; i++) {
+            currentVol -= 0.4 / steps;
+            if (currentVol < 0) currentVol = 0;
+            try {
+              await sound.setVolumeAsync(currentVol);
+            } catch {}
+            await new Promise((resolve) => setTimeout(resolve, stepTime));
+          }
+        }
+        await sound.stopAsync();
+        await sound.unloadAsync();
+      } catch (e) {
+        console.warn('[AlarmEngine] Error unloading sleep sound:', e);
+      }
+    }
+    this.state.activeSleepSoundId = null;
+    this.state.isSleepSoundLoading = false;
+    this.notify();
   }
 
   // Haversine formula to calculate distance in meters between coordinates

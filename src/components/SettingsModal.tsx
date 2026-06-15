@@ -15,8 +15,8 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { Audio } from 'expo-av';
 import { Asset } from 'expo-asset';
-import { Theme } from '../theme/colors';
 import { alarmSettings, RINGTONE_OPTIONS, AlarmSettings } from '../services/alarmSettings';
+import { useTheme } from '../theme/ThemeContext';
 
 interface SettingsModalProps {
   visible: boolean;
@@ -43,10 +43,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   lineFilter,
   onSaveLineFilter,
 }) => {
+  const { colors, themeMode, setThemeMode, isDark, glowShadow } = useTheme();
+  
   const [localLine, setLocalLine] = useState(lineFilter);
   const [currentSettings, setCurrentSettings] = useState<AlarmSettings>(alarmSettings.get());
   const [previewSound, setPreviewSound] = useState<Audio.Sound | null>(null);
   const [previewingId, setPreviewingId] = useState<string | null>(null);
+
+  const styles = getStyles(colors, isDark, glowShadow);
 
   // Sync settings cache when modal opens
   useEffect(() => {
@@ -161,7 +165,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <View style={styles.header}>
             <Text style={styles.title}>Trip Config & Settings</Text>
             <TouchableOpacity onPress={handleSave} style={styles.closeBtn}>
-              <Ionicons name="close-circle" size={24} color={Theme.colors.glowCyan} />
+              <Ionicons name="close-circle" size={24} color={colors.glowCyan} />
             </TouchableOpacity>
           </View>
 
@@ -194,6 +198,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </View>
             </View>
 
+            {/* App Theme Selector */}
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>App Theme</Text>
+              <Text style={styles.sectionDesc}>Choose between dark Obsidian neon, clean Light, or System default:</Text>
+              <View style={styles.chipGrid}>
+                {(['light', 'dark', 'system'] as const).map((mode) => (
+                  <TouchableOpacity
+                    key={mode}
+                    style={[
+                      styles.chip,
+                      themeMode === mode && styles.chipActive,
+                    ]}
+                    onPress={() => setThemeMode(mode)}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        themeMode === mode && styles.chipTextActive,
+                      ]}
+                    >
+                      {mode.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </View>
+
             {/* Alarm Sound Picker */}
             <View style={styles.section}>
               <Text style={styles.sectionTitle}>Alarm Sound</Text>
@@ -217,7 +248,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Ionicons
                         name="checkmark-circle"
                         size={18}
-                        color={Theme.colors.glowCyan}
+                        color={colors.glowCyan}
                         style={{ marginLeft: 'auto', marginRight: 10 }}
                       />
                     )}
@@ -229,7 +260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Ionicons
                         name={isPreviewing ? 'stop' : 'play'}
                         size={14}
-                        color={isPreviewing ? Theme.colors.background : Theme.colors.glowCyan}
+                        color={isPreviewing ? colors.background : colors.glowCyan}
                       />
                     </TouchableOpacity>
                   </TouchableOpacity>
@@ -249,9 +280,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Switch
                   value={currentSettings.escalateVolume}
                   onValueChange={toggleEscalation}
-                  trackColor={{ false: Theme.colors.border, true: Theme.colors.glowCyan + '55' }}
-                  thumbColor={currentSettings.escalateVolume ? Theme.colors.glowCyan : Theme.colors.muted}
-                  ios_backgroundColor={Theme.colors.border}
+                  trackColor={{ false: colors.border, true: colors.glowCyan + '55' }}
+                  thumbColor={currentSettings.escalateVolume ? colors.glowCyan : colors.muted}
+                  ios_backgroundColor={colors.border}
                 />
               </View>
             </View>
@@ -261,13 +292,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Text style={styles.sectionTitle}>Train Line Filter</Text>
               <Text style={styles.sectionDesc}>Filter delays based on your specific train (e.g. ICE 74, RE 1, S3):</Text>
               <View style={styles.inputContainer}>
-                <Ionicons name="git-branch" size={18} color={Theme.colors.accent} style={styles.inputIcon} />
+                <Ionicons name="git-branch" size={18} color={colors.accent} style={styles.inputIcon} />
                 <TextInput
                   style={styles.input}
                   value={localLine}
                   onChangeText={setLocalLine}
                   placeholder="e.g. ICE 74 (leave empty for any train)"
-                  placeholderTextColor={Theme.colors.textSecondary}
+                  placeholderTextColor={colors.textSecondary}
                 />
               </View>
             </View>
@@ -279,7 +310,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Android/iOS battery savers will aggressively sleep background services. Click below to view settings and set Naptrip to "Do Not Optimize" or "Always Allow Location" to guarantee background wakeup.
               </Text>
               <TouchableOpacity style={styles.batteryBtn} onPress={openBatterySettings}>
-                <Ionicons name="flash-outline" size={18} color={Theme.colors.background} style={styles.btnIcon} />
+                <Ionicons name="flash-outline" size={18} color={colors.background} style={styles.btnIcon} />
                 <Text style={styles.batteryBtnText}>MANAGE APP BATTERY RULES</Text>
               </TouchableOpacity>
             </View>
@@ -293,10 +324,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
 };
 
-const styles = StyleSheet.create({
+const getStyles = (colors: any, isDark: boolean, glowShadow: any) => StyleSheet.create({
   overlay: {
     flex: 1,
-    backgroundColor: 'rgba(11, 12, 16, 0.75)',
+    backgroundColor: isDark ? 'rgba(11, 12, 16, 0.75)' : 'rgba(0, 0, 0, 0.45)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 20,
@@ -304,14 +335,14 @@ const styles = StyleSheet.create({
   modalCard: {
     width: '100%',
     maxHeight: '88%',
-    backgroundColor: Theme.colors.cardBg,
+    backgroundColor: colors.cardBg,
     borderRadius: 22,
     borderWidth: 1,
-    borderColor: Theme.colors.border,
+    borderColor: colors.border,
     padding: 24,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 16 },
-    shadowOpacity: 0.6,
+    shadowOpacity: isDark ? 0.6 : 0.1,
     shadowRadius: 20,
     elevation: 20,
   },
@@ -321,11 +352,11 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 20,
     borderBottomWidth: 1,
-    borderBottomColor: Theme.colors.border,
+    borderBottomColor: colors.border,
     paddingBottom: 16,
   },
   title: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 20,
     fontWeight: '700',
   },
@@ -339,13 +370,13 @@ const styles = StyleSheet.create({
     marginBottom: 24,
   },
   sectionTitle: {
-    color: Theme.colors.glowCyan,
+    color: colors.glowCyan,
     fontSize: 15,
     fontWeight: '700',
     marginBottom: 6,
   },
   sectionDesc: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 12,
     lineHeight: 18,
     marginBottom: 12,
@@ -357,9 +388,9 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   chip: {
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    backgroundColor: isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.03)',
     borderWidth: 1,
-    borderColor: Theme.colors.border,
+    borderColor: colors.border,
     borderRadius: 10,
     paddingVertical: 10,
     paddingHorizontal: 14,
@@ -367,60 +398,60 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   chipActive: {
-    backgroundColor: Theme.colors.glowCyan + '15',
-    borderColor: Theme.colors.glowCyan,
+    backgroundColor: colors.glowCyan + '15',
+    borderColor: colors.glowCyan,
   },
   chipText: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 13,
     fontWeight: '500',
   },
   chipTextActive: {
-    color: Theme.colors.glowCyan,
+    color: colors.glowCyan,
     fontWeight: '700',
   },
   // Ringtone rows
   ringtoneRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.03)',
+    backgroundColor: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.01)',
     borderWidth: 1,
-    borderColor: Theme.colors.border,
+    borderColor: colors.border,
     borderRadius: 12,
     paddingVertical: 12,
     paddingHorizontal: 14,
     marginBottom: 8,
   },
   ringtoneRowActive: {
-    borderColor: Theme.colors.glowCyan,
-    backgroundColor: 'rgba(102, 252, 241, 0.05)',
+    borderColor: colors.glowCyan,
+    backgroundColor: colors.glowCyan + '0D', // 5% opacity
   },
   ringtoneEmoji: {
     fontSize: 20,
     marginRight: 12,
   },
   ringtoneLabel: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 14,
     fontWeight: '500',
     flex: 1,
   },
   ringtoneLabelActive: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontWeight: '700',
   },
   previewBtn: {
     width: 30,
     height: 30,
     borderRadius: 15,
-    backgroundColor: 'rgba(102, 252, 241, 0.1)',
+    backgroundColor: colors.glowCyan + '1A', // 10% opacity
     borderWidth: 1,
-    borderColor: Theme.colors.glowCyan,
+    borderColor: colors.glowCyan,
     alignItems: 'center',
     justifyContent: 'center',
   },
   previewBtnActive: {
-    backgroundColor: Theme.colors.glowCyan,
+    backgroundColor: colors.glowCyan,
   },
   // Escalation toggle
   toggleRow: {
@@ -431,10 +462,10 @@ const styles = StyleSheet.create({
   inputContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(0,0,0,0.2)',
+    backgroundColor: isDark ? 'rgba(0,0,0,0.2)' : 'rgba(0,0,0,0.03)',
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: Theme.colors.border,
+    borderColor: colors.border,
     paddingHorizontal: 14,
     height: 48,
   },
@@ -443,7 +474,7 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
   },
   // Battery button
@@ -451,13 +482,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: Theme.colors.accent,
+    backgroundColor: colors.accent,
     borderRadius: 12,
     height: 48,
-    ...Theme.glowShadow(Theme.colors.accent),
+    ...glowShadow(colors.accent),
   },
   batteryBtnText: {
-    color: Theme.colors.background,
+    color: isDark ? colors.background : '#FFFFFF',
     fontSize: 13,
     fontWeight: '800',
   },

@@ -10,6 +10,7 @@ import {
   Platform,
   ScrollView,
   KeyboardAvoidingView,
+  Keyboard,
   Alert,
   Share,
 } from 'react-native';
@@ -18,19 +19,23 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import { Theme } from './src/theme/colors';
-import { AlarmEngine, TripState } from './src/services/alarmEngine';
-import { dbApi, DBStation, DBArrival } from './src/services/dbApi';
+import { useTheme, ThemeProvider } from './src/theme/ThemeContext';
+import { AlarmEngine, TripState, SLEEP_SOUND_OPTIONS } from './src/services/alarmEngine';
+import { dbApi, DBStation, DBArrival, DBNearbyStop, DBDeparture } from './src/services/dbApi';
 import { StationSearch } from './src/components/StationSearch';
 import { AlarmOverlay } from './src/components/AlarmOverlay';
 import { SettingsModal } from './src/components/SettingsModal';
 import { JourneyProgressBar } from './src/components/JourneyProgressBar';
 import { OnboardingModal } from './src/components/OnboardingModal';
 
-export default function App() {
+function MainApp() {
+  const { colors, isDark, glassmorphism, glowShadow } = useTheme();
+  const styles = getStyles(colors, isDark, glassmorphism, glowShadow);
   const [tripState, setTripState] = useState<TripState>(AlarmEngine.getState());
   const [currentLocation, setCurrentLocation] = useState<Location.LocationObject | null>(null);
-  
+  /** Tracks the software keyboard height on Android for manual bottom-card lift */
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
   // Selection workflow states
   const [selectedStation, setSelectedStation] = useState<DBStation | null>(null);
   const [upcomingArrivals, setUpcomingArrivals] = useState<DBArrival[]>([]);
@@ -41,8 +46,18 @@ export default function App() {
   const [tempMapPin, setTempMapPin] = useState<DBStation | null>(null);
   const [resolvingMapPin, setResolvingMapPin] = useState(false);
 
+  // Nearby stops & Departures states
+  const [nearbyStops, setNearbyStops] = useState<DBNearbyStop[]>([]);
+  const [selectedDeparturesStop, setSelectedDeparturesStop] = useState<DBNearbyStop | null>(null);
+  const [departuresList, setDeparturesList] = useState<DBDeparture[]>([]);
+  const [loadingDepartures, setLoadingDepartures] = useState(false);
+  const [idleTab, setIdleTab] = useState<'search' | 'departures'>('search');
+  const [departuresError, setDeparturesError] = useState<string | null>(null);
+
   // Map reference and smooth re-center handler
   const mapRef = useRef<MapView | null>(null);
+  // Suppress the map onPress that fires alongside onPoiClick / onLongPress on Android
+  const suppressNextMapPress = useRef(false);
 
   const handleRecenter = () => {
     if (currentLocation && mapRef.current) {
@@ -76,6 +91,21 @@ export default function App() {
         if (raw) setRecentDestinations(JSON.parse(raw));
       })
       .catch(() => {});
+  }, []);
+
+  // Track keyboard visibility on Android to lift the bottom card above the keyboard
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const showSub = Keyboard.addListener('keyboardDidShow', (e) => {
+      setKeyboardHeight(e.endCoordinates.height);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
   }, []);
 
   /** Prepend destination to recents list, deduplicate by id, cap at 5 */
@@ -128,6 +158,108 @@ export default function App() {
       .catch(() => setHasOnboarded(false));
   }, []);
 
+  // Fetch nearby stops periodically when idle (not running trip)
+  useEffect(() => {
+    if (tripState.isTripRunning || !currentLocation) return;
+
+    let active = true;
+    const fetchStops = async () => {
+      try {
+        const stops = await dbApi.getNearbyStops(
+          currentLocation.coords.latitude,
+          currentLocation.coords.longitude,
+          1000, // 1km
+          10    // max 10 stops
+        );
+        if (active) {
+          setNearbyStops(stops);
+          // Auto-detect closest stop if none selected yet
+          if (stops.length > 0 && !selectedDeparturesStop) {
+            setSelectedDeparturesStop(stops[0]);
+          }
+        }
+      } catch (e) {
+        console.warn('[App] Failed to fetch nearby stops:', e);
+      }
+    };
+
+    fetchStops();
+    const timer = setInterval(fetchStops, 30000); // 30s refresh
+
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [tripState.isTripRunning, currentLocation]);
+
+  // Fetch departures for selected stop
+  const fetchDepartures = async () => {
+    if (!selectedDeparturesStop) return;
+    setLoadingDepartures(true);
+    setDeparturesError(null);
+    try {
+      const deps = await dbApi.getStationDepartures(selectedDeparturesStop.id, 90, 15);
+      setDeparturesList(deps);
+    } catch (e) {
+      setDeparturesError('Failed to load departures');
+      console.warn('[App] Departures fetch error:', e);
+    } finally {
+      setLoadingDepartures(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedDeparturesStop || tripState.isTripRunning) return;
+
+    fetchDepartures();
+
+    // Auto-refresh every 60s
+    const timer = setInterval(fetchDepartures, 60000);
+    return () => clearInterval(timer);
+  }, [selectedDeparturesStop, tripState.isTripRunning]);
+
+  const renderDepartureItem = (dep: DBDeparture, index: number) => {
+    let iconName: React.ComponentProps<typeof Ionicons>['name'] = 'train-outline';
+    const prod = dep.line.product || '';
+    if (prod === 'bus') iconName = 'bus-outline';
+    else if (prod === 'subway' || prod === 'tram') iconName = 'subway-outline';
+
+    const plannedMs = new Date(dep.plannedWhen).getTime();
+    const actualMs = dep.when ? new Date(dep.when).getTime() : plannedMs;
+    const minutesLeft = Math.ceil((actualMs - Date.now()) / 60000);
+    const timeDisplay = minutesLeft <= 0 ? 'Now' : `${minutesLeft}m`;
+
+    return (
+      <View key={index} style={styles.departureItem}>
+        <View style={styles.depLineAndIcon}>
+          <Ionicons name={iconName} size={15} color={colors.glowCyan} style={{ marginRight: 6 }} />
+          <View style={styles.depLineBadge}>
+            <Text style={styles.depLineText}>{dep.line.name}</Text>
+          </View>
+        </View>
+
+        <View style={{ flex: 1, marginLeft: 10 }}>
+          <Text style={styles.depDirection} numberOfLines={1}>{dep.direction}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
+            {dep.platform && (
+              <Text style={styles.depPlatform}>Pl. {dep.platform} • </Text>
+            )}
+            <Text style={styles.depScheduledTime}>{formatTime(dep.plannedWhen)}</Text>
+          </View>
+        </View>
+
+        <View style={{ alignItems: 'flex-end' }}>
+          <Text style={styles.depCountdown}>{timeDisplay}</Text>
+          {dep.delay && dep.delay > 0 ? (
+            <Text style={styles.depDelayText}>+{Math.round(dep.delay / 60)}m delay</Text>
+          ) : (
+            <Text style={styles.depOnTime}>On Time</Text>
+          )}
+        </View>
+      </View>
+    );
+  };
+
   const handleOnboardingComplete = async () => {
     try {
       await AsyncStorage.setItem('naptrip_onboarded', 'true');
@@ -156,7 +288,7 @@ export default function App() {
     (async () => {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (status !== 'granted') return;
-      
+
       const loc = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.Balanced,
       });
@@ -195,9 +327,24 @@ export default function App() {
       setLoadingArrivals(true);
       setUpcomingArrivals([]);
       setSelectedArrival(null);
-      
-      // Only resolve VBB transit schedules if the OSM item is categorized as a stop/station
-      if (selectedStation.category === 'transit') {
+
+      const isTransitName = (name: string) => {
+        const n = name.toLowerCase();
+        return (
+          n.includes('bahnhof') ||
+          n.includes('station') ||
+          n.includes('bus') ||
+          n.includes('tram') ||
+          n.includes('haltestelle') ||
+          n.includes('s+') ||
+          n.includes('u+') ||
+          n.includes('u-bhf') ||
+          n.includes('s-bhf')
+        );
+      };
+
+      // Resolve VBB transit schedules if category is transit OR name matches standard transit keywords
+      if (selectedStation.category === 'transit' || isTransitName(selectedStation.name)) {
         dbApi.resolveHafasIdByName(selectedStation.name)
           .then((hafasId) => {
             if (hafasId) {
@@ -222,11 +369,11 @@ export default function App() {
 
   const handleStartTrip = async () => {
     if (!selectedStation) return;
-    
+
     try {
       // Determine arrival time
-      const arrivalTime = selectedArrival 
-        ? selectedArrival.plannedWhen 
+      const arrivalTime = selectedArrival
+        ? selectedArrival.plannedWhen
         : new Date(Date.now() + 30 * 60 * 1000).toISOString(); // fallback 30m
 
       const finalLine = selectedArrival ? selectedArrival.line.name : lineFilter;
@@ -235,7 +382,8 @@ export default function App() {
         selectedStation,
         wakeUpRadius,
         finalLine,
-        arrivalTime
+        arrivalTime,
+        selectedArrival?.tripId, // Pass tripId for stop-sequence lookups
       );
 
       // Save to recents after a successful trip start
@@ -263,9 +411,15 @@ export default function App() {
     const etaLine = speedEtaLabel !== '--:--'
       ? `Speed ETA: ${speedEtaLabel}`
       : `Scheduled arrival: ${scheduledTime}`;
-    const distLine = tripState.distanceToDestinationMeters !== null
-      ? `${formatDistance(tripState.distanceToDestinationMeters)} remaining`
-      : '';
+
+    // Build distance line using the smarter distance signal
+    let distLine = '';
+    if (tripState.stopsToDestination !== null) {
+      const s = tripState.stopsToDestination;
+      distLine = `${s} stop${s === 1 ? '' : 's'} remaining`;
+    } else if (tripState.distanceToDestinationMeters !== null) {
+      distLine = `${formatDistance(tripState.distanceToDestinationMeters)} remaining`;
+    }
 
     const message = [
       `📍 I'm on my way to ${destName} and using Naptrip to wake me up.`,
@@ -284,13 +438,68 @@ export default function App() {
     }
   };
 
+  /**
+   * Formats the remaining distance for display (km/m).
+   * The stopsToDestination display is handled separately via distanceStatValue.
+   */
   const formatDistance = (meters: number | null): string => {
     if (meters === null) return 'Calculating...';
     if (meters >= 1000) {
       return `${(meters / 1000).toFixed(1)} km`;
     }
-    return `${meters} m`;
+    return `${Math.round(meters)} m`;
   };
+
+  // Helper to slice upcoming route points for active glowing overlay polyline
+  const activeRouteSegment = (() => {
+    const coords = tripState.currentCoords;
+    const points = tripState.routePoints;
+    if (!coords || !points || points.length === 0) return null;
+
+    let closestIndex = 0;
+    let minDistance = Infinity;
+
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      const d = Math.pow(p.latitude - coords.latitude, 2) + Math.pow(p.longitude - coords.longitude, 2);
+      if (d < minDistance) {
+        minDistance = d;
+        closestIndex = i;
+      }
+    }
+
+    return [coords, ...points.slice(closestIndex)];
+  })();
+
+  /**
+   * Returns the primary value for the 'Distance Left' stat box.
+   * Priority: stops (transit HAFAS) > schedule time > corrected Haversine distance.
+   */
+  const distanceStatValue = (() => {
+    if (tripState.stopsToDestination !== null) {
+      const s = tripState.stopsToDestination;
+      return s === 0 ? 'Arriving!' : `${s} stop${s === 1 ? '' : 's'}`;
+    }
+    if (tripState.distanceMethod === 'schedule' && tripState.actualArrivalTime) {
+      const msLeft = new Date(tripState.actualArrivalTime).getTime() - Date.now();
+      if (msLeft > 0) {
+        const minsLeft = Math.ceil(msLeft / 60000);
+        return `~${minsLeft} min`;
+      }
+    }
+    return formatDistance(tripState.distanceToDestinationMeters);
+  })();
+
+  /** Dynamic label for the distance stat box */
+  const distanceStatLabel = (() => {
+    if (tripState.stopsToDestination !== null) return 'Stops Left';
+    if (tripState.distanceMethod === 'schedule') return 'Est. Time Left';
+    return 'Distance Left';
+  })();
+
+  /** Ionicon for the auto-detected transport mode shown next to the distance stat */
+  const distanceModeIcon: React.ComponentProps<typeof Ionicons>['name'] =
+    tripState.transportMode === 'car' ? 'car-outline' : 'train-outline';
 
   const formatDelay = (seconds: number): string => {
     if (seconds <= 0) return 'On Time';
@@ -321,11 +530,13 @@ export default function App() {
     return new Date(etaMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   })();
 
-  /** Show walking hint when within 500m */
+  /** Show walking hint when very close: within 500m OR on the very last stop */
   const showWalkingHint =
     tripState.isTripRunning &&
-    tripState.distanceToDestinationMeters !== null &&
-    tripState.distanceToDestinationMeters <= 500 &&
+    (
+      (tripState.distanceToDestinationMeters !== null && tripState.distanceToDestinationMeters <= 500) ||
+      tripState.stopsToDestination === 1
+    ) &&
     !tripState.isAlarmTriggered;
 
   // Center coordinate calculation
@@ -339,7 +550,7 @@ export default function App() {
 
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor={Theme.colors.background} />
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
 
       {/* Map Section */}
       <MapView
@@ -358,12 +569,13 @@ export default function App() {
           latitudeDelta: 0.04,
           longitudeDelta: 0.04,
         }}
-        customMapStyle={DARK_MAP_STYLE}
+        customMapStyle={isDark ? DARK_MAP_STYLE : undefined}
         showsUserLocation
         onLongPress={async (e) => {
           if (tripState.isTripRunning) return; // Disable long-press when a trip is active
+          suppressNextMapPress.current = true; // Prevent onPress from clearing the pin
           const coords = e.nativeEvent.coordinate;
-          
+
           // Set immediately to a generic dropped pin as a placeholder while geocoding
           const placeholderPin: DBStation = {
             id: `temp_${coords.latitude.toFixed(6)}_${coords.longitude.toFixed(6)}`,
@@ -375,7 +587,7 @@ export default function App() {
           setTempMapPin(placeholderPin);
           setResolvingMapPin(true);
           setSelectedStation(null); // Clear selected if they drop a new pin
-          
+
           try {
             const station = await dbApi.reverseGeocode(coords.latitude, coords.longitude);
             if (station) {
@@ -393,8 +605,9 @@ export default function App() {
         }}
         onPoiClick={async (e) => {
           if (tripState.isTripRunning) return; // Disable POI click when active
+          suppressNextMapPress.current = true; // Prevent onPress from clearing the pin
           const poi = e.nativeEvent;
-          
+
           const placeholderPin: DBStation = {
             id: poi.placeId || `poi_${poi.coordinate.latitude.toFixed(6)}_${poi.coordinate.longitude.toFixed(6)}`,
             name: poi.name || 'Resolving landmark...',
@@ -405,7 +618,7 @@ export default function App() {
           setTempMapPin(placeholderPin);
           setResolvingMapPin(true);
           setSelectedStation(null);
-          
+
           try {
             const station = await dbApi.reverseGeocode(poi.coordinate.latitude, poi.coordinate.longitude);
             if (station) {
@@ -426,8 +639,13 @@ export default function App() {
           }
         }}
         onPress={() => {
-          // Tap empty map space to dismiss temp pin (if not actively geocoding)
-          if (!resolvingMapPin && tempMapPin) {
+          // If a POI click or long-press just fired, skip this press to avoid clearing the pin
+          if (suppressNextMapPress.current) {
+            suppressNextMapPress.current = false;
+            return;
+          }
+          // Tap empty map space to dismiss temp pin
+          if (tempMapPin) {
             setTempMapPin(null);
           }
         }}
@@ -451,7 +669,7 @@ export default function App() {
                           : 'pin'
                     }
                     size={20}
-                    color={Theme.colors.glowCyan}
+                    color={colors.glowCyan}
                   />
                 </View>
               </View>
@@ -462,7 +680,7 @@ export default function App() {
               center={(tripState.destination || selectedStation)!.location}
               radius={tripState.isTripRunning ? tripState.wakeUpRadiusMeters : wakeUpRadius}
               fillColor="rgba(102, 252, 241, 0.08)"
-              strokeColor={Theme.colors.glowCyan}
+              strokeColor={colors.glowCyan}
               strokeWidth={1.5}
             />
           </>
@@ -481,18 +699,83 @@ export default function App() {
           </Marker>
         )}
 
-        {/* Route Polyline: dashed line from user → destination (active trip only) */}
-        {tripState.isTripRunning && tripState.currentCoords && tripState.destination && (
-          <Polyline
-            coordinates={[
-              tripState.currentCoords,
-              tripState.destination.location,
-            ]}
-            strokeColor={Theme.colors.glowCyan}
-            strokeWidth={2.5}
-            lineDashPattern={[8, 6]}
-          />
+        {/* Route Geometry Polylines (Transit Stop Sequence or OSRM road coordinates) */}
+        {tripState.isTripRunning && tripState.routePoints && tripState.routePoints.length > 0 ? (
+          <>
+            {/* 1. Dim whole-trip underlay polyline */}
+            <Polyline
+              coordinates={tripState.routePoints}
+              strokeColor="rgba(102, 252, 241, 0.22)"
+              strokeWidth={3}
+            />
+
+            {/* 2. Bold neon glowing active overlay polyline starting from user live position */}
+            {activeRouteSegment && activeRouteSegment.length > 0 && (
+              <Polyline
+                coordinates={activeRouteSegment}
+                strokeColor={colors.glowCyan}
+                strokeWidth={3.8}
+                lineDashPattern={Platform.OS === 'android' ? [12, 8] : undefined}
+              />
+            )}
+
+            {/* 3. Subtle intermediate transit station indicators (Transit mode only) */}
+            {tripState.transportMode === 'transit' && tripState.transitStops && tripState.transitStops.map((pt, idx) => {
+              return (
+                <Marker
+                  key={`stop-node-${idx}`}
+                  coordinate={pt}
+                  title={pt.name}
+                  anchor={{ x: 0.5, y: 0.5 }}
+                >
+                  <View style={styles.routeNodeCircleOuter}>
+                    <View style={styles.routeNodeCircleInner} />
+                  </View>
+                </Marker>
+              );
+            })}
+          </>
+        ) : (
+          /* Fallback: straight-line dashed polyline if route coordinates are unavailable */
+          tripState.isTripRunning && tripState.currentCoords && tripState.destination && (
+            <Polyline
+              coordinates={[
+                tripState.currentCoords,
+                tripState.destination.location,
+              ]}
+              strokeColor={colors.glowCyan}
+              strokeWidth={2.5}
+              lineDashPattern={[8, 6]}
+            />
+          )
         )}
+
+        {/* Nearby Stops Radar Markers (Idle/Pre-trip only) */}
+        {!tripState.isTripRunning && nearbyStops.map((stop) => (
+          <Marker
+            key={stop.id}
+            coordinate={stop.location}
+            title={stop.name}
+            description={`${stop.distance}m away`}
+            onPress={() => {
+              setSelectedDeparturesStop(stop);
+              setIdleTab('departures');
+            }}
+          >
+            <View style={styles.nearbyStopMarkerWrapper}>
+              <View style={[
+                styles.nearbyStopMarker,
+                selectedDeparturesStop?.id === stop.id && styles.nearbyStopMarkerActive
+              ]}>
+                <Ionicons
+                  name="bus"
+                  size={12}
+                  color={selectedDeparturesStop?.id === stop.id ? colors.background : colors.glowCyan}
+                />
+              </View>
+            </View>
+          </Marker>
+        ))}
       </MapView>
 
       {/* Interface Panel Overlay */}
@@ -501,19 +784,19 @@ export default function App() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         pointerEvents="box-none"
       >
-        
+
         {/* Floating Top Header bar */}
         <View style={styles.topHeader}>
           <View>
             <Text style={styles.brandTitle}>Naptrip</Text>
             <Text style={styles.brandSubtitle}>Smart Commuter Alarms</Text>
           </View>
-          <TouchableOpacity 
-            style={styles.settingsIcon} 
+          <TouchableOpacity
+            style={styles.settingsIcon}
             onPress={() => setShowSettings(true)}
             activeOpacity={0.7}
           >
-            <Ionicons name="options-outline" size={24} color={Theme.colors.glowCyan} />
+            <Ionicons name="options-outline" size={24} color={colors.glowCyan} />
           </TouchableOpacity>
         </View>
         {/* Floating Locate/GPS Button */}
@@ -523,12 +806,19 @@ export default function App() {
             onPress={handleRecenter}
             activeOpacity={0.85}
           >
-            <Ionicons name="navigate" size={20} color={Theme.colors.glowCyan} />
+            <Ionicons name="navigate" size={20} color={colors.glowCyan} />
           </TouchableOpacity>
         </View>
 
         {/* Dynamic Card Area */}
-        <View style={styles.bottomCard}>
+        <View style={[
+          styles.bottomCard,
+          // On Android, manually push the card above the software keyboard.
+          // keyboardHeight is 0 when the keyboard is hidden (no visual change).
+          Platform.OS === 'android' && keyboardHeight > 0
+            ? { marginBottom: keyboardHeight + 8 }
+            : null,
+        ]}>
 
           {/* STATE 4: MAP PIN DROPPED - PREVIEW CARD */}
           {(tempMapPin || resolvingMapPin) ? (
@@ -542,7 +832,7 @@ export default function App() {
 
               {resolvingMapPin ? (
                 <View style={styles.previewLoading}>
-                  <ActivityIndicator color={Theme.colors.glowCyan} style={{ marginBottom: 12 }} />
+                  <ActivityIndicator color={colors.glowCyan} style={{ marginBottom: 12 }} />
                   <Text style={styles.previewLoadingText}>Resolving location details...</Text>
                 </View>
               ) : tempMapPin ? (
@@ -557,7 +847,7 @@ export default function App() {
                             : 'pin-outline'
                       }
                       size={20}
-                      color={Theme.colors.glowCyan}
+                      color={colors.glowCyan}
                       style={{ marginRight: 8 }}
                     />
                     <Text style={styles.selectedStationName} numberOfLines={1}>
@@ -583,7 +873,7 @@ export default function App() {
                       }}
                       activeOpacity={0.8}
                     >
-                      <Ionicons name="checkmark-circle-outline" size={16} color={Theme.colors.background} style={{ marginRight: 6 }} />
+                      <Ionicons name="checkmark-circle-outline" size={16} color={colors.background} style={{ marginRight: 6 }} />
                       <Text style={styles.previewConfirmBtnText}>SET DESTINATION</Text>
                     </TouchableOpacity>
                   </View>
@@ -595,7 +885,7 @@ export default function App() {
           /* STATE 1: ACTIVE TRIP IN PROGRESS */
           : tripState.isTripRunning ? (
             <View style={styles.activePanel}>
-              
+
               <View style={styles.activeHeader}>
                 <View style={styles.activeStatusDot} />
                 <Text style={styles.activeStatusText}>SLEEP MONITORING RUNNING</Text>
@@ -609,29 +899,34 @@ export default function App() {
               {/* Walking hint when very close to stop */}
               {showWalkingHint && (
                 <View style={styles.walkingHintBanner}>
-                  <Ionicons name="walk" size={16} color={Theme.colors.glowGreen} style={{ marginRight: 8 }} />
+                  <Ionicons name="walk" size={16} color={colors.glowGreen} style={{ marginRight: 8 }} />
                   <Text style={styles.walkingHintText}>
-                    You're {formatDistance(tripState.distanceToDestinationMeters)} away — head to the platform!
+                    {tripState.stopsToDestination === 1
+                      ? 'Next stop is yours — get ready to disembark!'
+                      : `You're ${formatDistance(tripState.distanceToDestinationMeters)} away — head to the platform!`}
                   </Text>
                 </View>
               )}
-              
+
               <View style={styles.statGrid}>
-                
+
                 <View style={styles.statBox}>
-                  <Ionicons name="navigate-outline" size={16} color={Theme.colors.glowCyan} />
-                  <Text style={styles.statLabel}>Distance Left</Text>
-                  <Text style={styles.statVal}>{formatDistance(tripState.distanceToDestinationMeters)}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                    <Ionicons name={distanceModeIcon} size={14} color={colors.glowCyan} />
+                    <Ionicons name="navigate-outline" size={14} color={colors.glowCyan} />
+                  </View>
+                  <Text style={styles.statLabel}>{distanceStatLabel}</Text>
+                  <Text style={styles.statVal}>{distanceStatValue}</Text>
                 </View>
 
                 <View style={styles.statBox}>
-                  <Ionicons name="time-outline" size={16} color={Theme.colors.glowGreen} />
+                  <Ionicons name="time-outline" size={16} color={colors.glowGreen} />
                   <Text style={styles.statLabel}>Scheduled Arrival</Text>
                   <Text style={styles.statVal}>{formatTime(tripState.actualArrivalTime)}</Text>
                 </View>
 
                 <View style={styles.statBox}>
-                  <Ionicons name="speedometer-outline" size={16} color={Theme.colors.glowCyan} />
+                  <Ionicons name="speedometer-outline" size={16} color={colors.glowCyan} />
                   <Text style={styles.statLabel}>Speed ETA</Text>
                   <Text style={styles.statVal}>{speedEtaLabel}</Text>
                 </View>
@@ -639,20 +934,62 @@ export default function App() {
               </View>
 
               <View style={styles.delayStatusRow}>
-                <Ionicons 
-                  name="alert-circle-outline" 
-                  size={16} 
-                  color={tripState.delaySeconds > 0 ? Theme.colors.glowOrange : Theme.colors.glowGreen} 
+                <Ionicons
+                  name="alert-circle-outline"
+                  size={16}
+                  color={tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen}
                 />
                 <Text style={[
                   styles.delayText,
-                  { color: tripState.delaySeconds > 0 ? Theme.colors.glowOrange : Theme.colors.glowGreen }
+                  { color: tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen }
                 ]}>
                   Live: {formatDelay(tripState.delaySeconds)}
                 </Text>
                 {tripState.lineName ? (
                   <Text style={styles.lineTag}>Line: {tripState.lineName}</Text>
                 ) : null}
+              </View>
+
+              {/* Ambient Sleep Sound Section */}
+              <View style={styles.sleepSoundSection}>
+                <View style={styles.sleepSoundHeader}>
+                  <Ionicons name="headset-outline" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.sleepSoundTitle}>Ambient Sleep Aid</Text>
+                  {tripState.isSleepSoundLoading && (
+                    <ActivityIndicator size="small" color={colors.glowCyan} style={{ marginLeft: 'auto' }} />
+                  )}
+                </View>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 8, paddingVertical: 4 }}
+                >
+                  {SLEEP_SOUND_OPTIONS.map((option) => {
+                    const isActive = tripState.activeSleepSound === option.id;
+                    return (
+                      <TouchableOpacity
+                        key={option.id}
+                        style={[styles.sleepSoundChip, isActive && styles.sleepSoundChipActive]}
+                        onPress={() => {
+                          if (isActive) {
+                            AlarmEngine.stopSleepSound(300);
+                          } else {
+                            AlarmEngine.playSleepSound(option.id);
+                          }
+                        }}
+                        activeOpacity={0.75}
+                      >
+                        <Text style={styles.sleepSoundChipIcon}>{option.icon}</Text>
+                        <Text style={[styles.sleepSoundChipText, isActive && styles.sleepSoundChipTextActive]}>
+                          {option.label}
+                        </Text>
+                        {isActive && (
+                          <Ionicons name="stop-circle" size={14} color={colors.background} style={{ marginLeft: 4 }} />
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
               </View>
 
               {/* Share ETA + Abort row */}
@@ -662,7 +999,7 @@ export default function App() {
                   onPress={handleShareEta}
                   activeOpacity={0.75}
                 >
-                  <Ionicons name="share-social-outline" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Ionicons name="share-social-outline" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
                   <Text style={styles.shareBtnText}>SHARE ETA</Text>
                 </TouchableOpacity>
 
@@ -671,18 +1008,18 @@ export default function App() {
                   onPress={handleStopTrip}
                   activeOpacity={0.8}
                 >
-                  <Ionicons name="power" size={18} color={Theme.colors.background} style={{ marginRight: 6 }} />
+                  <Ionicons name="power" size={18} color={colors.background} style={{ marginRight: 6 }} />
                   <Text style={styles.abortBtnText}>ABORT</Text>
                 </TouchableOpacity>
               </View>
 
             </View>
-          ) 
-          
+          )
+
           /* STATE 2: STATION SELECTED - PRE-TRIP SELECTION SCREEN */
           : selectedStation ? (
             <View style={styles.selectionPanel}>
-              
+
               <View style={styles.panelHeaderRow}>
                 <Text style={styles.selectionTitle}>Setup Destination</Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
@@ -694,7 +1031,7 @@ export default function App() {
                     <Ionicons
                       name={isFavourite(selectedStation) ? 'star' : 'star-outline'}
                       size={20}
-                      color={isFavourite(selectedStation) ? '#FFD700' : Theme.colors.textSecondary}
+                      color={isFavourite(selectedStation) ? '#FFD700' : colors.textSecondary}
                     />
                   </TouchableOpacity>
                   <TouchableOpacity onPress={() => setSelectedStation(null)}>
@@ -707,7 +1044,7 @@ export default function App() {
 
               {/* Radius Detail Tag */}
               <View style={styles.radiusRow}>
-                <Ionicons name="expand" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
+                <Ionicons name="expand" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
                 <Text style={styles.radiusDetails}>Radius Trigger: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
                 <TouchableOpacity style={styles.radiusEditBtn} onPress={() => setShowSettings(true)}>
                   <Text style={styles.radiusEditBtnText}>Edit</Text>
@@ -718,10 +1055,10 @@ export default function App() {
               {selectedStation.category === 'transit' && (
                 <>
                   <Text style={styles.listHeader}>Select Your Upcoming Train (for Delay Checks):</Text>
-                  
+
                   <View style={styles.arrivalsContainer}>
                     {loadingArrivals ? (
-                      <ActivityIndicator color={Theme.colors.glowCyan} style={{ padding: 20 }} />
+                      <ActivityIndicator color={colors.glowCyan} style={{ padding: 20 }} />
                     ) : upcomingArrivals.length === 0 ? (
                       <Text style={styles.emptyArrivals}>No upcoming arrivals found. Start trip anyway?</Text>
                     ) : (
@@ -735,10 +1072,10 @@ export default function App() {
                             ]}
                             onPress={() => setSelectedArrival(arr)}
                           >
-                            <Ionicons 
-                              name="train-outline" 
-                              size={16} 
-                              color={selectedArrival?.tripId === arr.tripId ? Theme.colors.glowCyan : Theme.colors.textSecondary} 
+                            <Ionicons
+                              name="train-outline"
+                              size={16}
+                              color={selectedArrival?.tripId === arr.tripId ? colors.glowCyan : colors.textSecondary}
                               style={{ marginRight: 10 }}
                             />
                             <View style={{ flex: 1 }}>
@@ -761,127 +1098,210 @@ export default function App() {
                 </>
               )}
 
-              <TouchableOpacity 
-                style={styles.startBtn} 
+              <TouchableOpacity
+                style={styles.startBtn}
                 onPress={handleStartTrip}
                 activeOpacity={0.8}
               >
-                <Ionicons name="bed" size={20} color={Theme.colors.background} style={{ marginRight: 8 }} />
+                <Ionicons name="bed" size={20} color={colors.background} style={{ marginRight: 8 }} />
                 <Text style={styles.startBtnText}>START SLEEP MODE</Text>
               </TouchableOpacity>
 
             </View>
-          ) 
-          
-          /* STATE 3: IDLE TRIP - SEARCH STATION SCREEN */
+          )
+
+          /* STATE 3: IDLE TRIP - SEARCH / DEPARTURES TABS */
           : (
             <View style={styles.idlePanel}>
-              
+
               <Text style={styles.welcomeTitle}>Where are you sleeping to?</Text>
               <Text style={styles.welcomeSubtitle}>We will alarm you louder than silent mode as you approach.</Text>
 
-              <View style={{ marginVertical: 10, zIndex: 100 }}>
-                <StationSearch 
-                  onSelectStation={setSelectedStation} 
-                  userCoords={currentLocation ? currentLocation.coords : null}
-                />
+              {/* Tab Switcher */}
+              <View style={styles.idleTabRow}>
+                <TouchableOpacity
+                  style={[styles.idleTab, idleTab === 'search' && styles.idleTabActive]}
+                  onPress={() => setIdleTab('search')}
+                >
+                  <Ionicons name="search-outline" size={14} color={idleTab === 'search' ? colors.background : colors.glowCyan} style={{ marginRight: 5 }} />
+                  <Text style={[styles.idleTabText, idleTab === 'search' && styles.idleTabTextActive]}>Search</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.idleTab, idleTab === 'departures' && styles.idleTabActive]}
+                  onPress={() => setIdleTab('departures')}
+                >
+                  <Ionicons name="bus-outline" size={14} color={idleTab === 'departures' ? colors.background : colors.glowCyan} style={{ marginRight: 5 }} />
+                  <Text style={[styles.idleTabText, idleTab === 'departures' && styles.idleTabTextActive]}>Live Board</Text>
+                </TouchableOpacity>
               </View>
 
-              {/* Favourites Section */}
-              {favourites.length > 0 && (
-                <View style={styles.recentsSection}>
-                  <View style={styles.recentsHeaderRow}>
-                    <Ionicons name="star" size={13} color="#FFD700" style={{ marginRight: 5 }} />
-                    <Text style={styles.recentsLabel}>FAVOURITES</Text>
+              {idleTab === 'search' ? (
+                <>
+                  <View style={{ marginVertical: 10, zIndex: 100 }}>
+                    <StationSearch
+                      onSelectStation={setSelectedStation}
+                      userCoords={currentLocation ? currentLocation.coords : null}
+                    />
                   </View>
-                  {favourites.map((dest) => {
-                    const iconName =
-                      dest.category === 'transit'
-                        ? 'train-outline'
-                        : dest.category === 'address'
-                        ? 'home-outline'
-                        : 'location-outline';
-                    return (
-                      <TouchableOpacity
-                        key={dest.id}
-                        style={styles.favouriteRow}
-                        onPress={() => setSelectedStation(dest)}
-                        activeOpacity={0.75}
-                      >
-                        <View style={styles.favouriteIconWrap}>
-                          <Ionicons name={iconName} size={15} color={Theme.colors.glowCyan} />
-                        </View>
-                        <Text style={styles.favouriteRowText} numberOfLines={1}>
-                          {dest.name}
-                        </Text>
-                        <TouchableOpacity
-                          onPress={() => toggleFavourite(dest)}
-                          hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }}
-                        >
-                          <Ionicons name="star" size={15} color="#FFD700" />
-                        </TouchableOpacity>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-              )}
 
-              {/* Recent Destinations Row */}
-              {recentDestinations.length > 0 && (
-                <View style={styles.recentsSection}>
-                  <View style={styles.recentsHeaderRow}>
-                    <Ionicons name="time-outline" size={13} color={Theme.colors.textSecondary} style={{ marginRight: 5 }} />
-                    <Text style={styles.recentsLabel}>RECENT</Text>
+                  {/* Favourites Section */}
+                  {favourites.length > 0 && (
+                    <View style={styles.recentsSection}>
+                      <View style={styles.recentsHeaderRow}>
+                        <Ionicons name="star" size={13} color="#FFD700" style={{ marginRight: 5 }} />
+                        <Text style={styles.recentsLabel}>FAVOURITES</Text>
+                      </View>
+                      {favourites.map((dest) => {
+                        const iconName =
+                          dest.category === 'transit'
+                            ? 'train-outline'
+                            : dest.category === 'address'
+                            ? 'home-outline'
+                            : 'location-outline';
+                        return (
+                          <TouchableOpacity
+                            key={dest.id}
+                            style={styles.favouriteRow}
+                            onPress={() => setSelectedStation(dest)}
+                            activeOpacity={0.75}
+                          >
+                            <View style={styles.favouriteIconWrap}>
+                              <Ionicons name={iconName as any} size={15} color={colors.glowCyan} />
+                            </View>
+                            <Text style={styles.favouriteRowText} numberOfLines={1}>
+                              {dest.name}
+                            </Text>
+                            <TouchableOpacity
+                              onPress={() => toggleFavourite(dest)}
+                              hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }}
+                            >
+                              <Ionicons name="star" size={15} color="#FFD700" />
+                            </TouchableOpacity>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  )}
+
+                  {/* Recent Destinations Row */}
+                  {recentDestinations.length > 0 && (
+                    <View style={styles.recentsSection}>
+                      <View style={styles.recentsHeaderRow}>
+                        <Ionicons name="time-outline" size={13} color={colors.textSecondary} style={{ marginRight: 5 }} />
+                        <Text style={styles.recentsLabel}>RECENT</Text>
+                      </View>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        style={styles.recentsScroll}
+                        contentContainerStyle={{ gap: 8 }}
+                      >
+                        {recentDestinations.map((dest) => {
+                          const iconName =
+                            dest.category === 'transit'
+                              ? 'train-outline'
+                              : dest.category === 'address'
+                              ? 'home-outline'
+                              : 'location-outline';
+                          return (
+                            <TouchableOpacity
+                              key={dest.id}
+                              style={styles.recentChip}
+                              onPress={() => setSelectedStation(dest)}
+                              activeOpacity={0.75}
+                            >
+                              <Ionicons
+                                name={iconName as any}
+                                size={13}
+                                color={colors.glowCyan}
+                                style={{ marginRight: 6 }}
+                              />
+                              <Text style={styles.recentChipText} numberOfLines={1}>
+                                {dest.name}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  )}
+
+                  <View style={styles.quickSettingsRow}>
+                    <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
+                      <Ionicons name="expand" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                      <Text style={styles.quickConfigText}>Radius: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
+                      <Ionicons name="git-branch" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                      <Text style={styles.quickConfigText}>
+                        Line: {lineFilter ? lineFilter : 'Any Train'}
+                      </Text>
+                    </TouchableOpacity>
                   </View>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={styles.recentsScroll}
-                    contentContainerStyle={{ gap: 8 }}
-                  >
-                    {recentDestinations.map((dest) => {
-                      const iconName =
-                        dest.category === 'transit'
-                          ? 'train-outline'
-                          : dest.category === 'address'
-                          ? 'home-outline'
-                          : 'location-outline';
-                      return (
+                </>
+              ) : (
+                /* DEPARTURES TAB */
+                <View style={styles.departuresTabContent}>
+                  {/* Nearby Stop Selector */}
+                  {nearbyStops.length > 0 && (
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={{ gap: 8, marginBottom: 10 }}
+                    >
+                      {nearbyStops.map((stop) => (
                         <TouchableOpacity
-                          key={dest.id}
-                          style={styles.recentChip}
-                          onPress={() => setSelectedStation(dest)}
-                          activeOpacity={0.75}
+                          key={stop.id}
+                          style={[
+                            styles.nearbyStopChip,
+                            selectedDeparturesStop?.id === stop.id && styles.nearbyStopChipActive,
+                          ]}
+                          onPress={() => setSelectedDeparturesStop(stop)}
                         >
                           <Ionicons
-                            name={iconName}
-                            size={13}
-                            color={Theme.colors.glowCyan}
-                            style={{ marginRight: 6 }}
+                            name="bus-outline"
+                            size={12}
+                            color={selectedDeparturesStop?.id === stop.id ? colors.background : colors.glowCyan}
+                            style={{ marginRight: 5 }}
                           />
-                          <Text style={styles.recentChipText} numberOfLines={1}>
-                            {dest.name}
+                          <Text style={[
+                            styles.nearbyStopChipText,
+                            selectedDeparturesStop?.id === stop.id && styles.nearbyStopChipTextActive,
+                          ]} numberOfLines={1}>
+                            {stop.name}
                           </Text>
+                          <Text style={styles.nearbyStopDistance}> {stop.distance}m</Text>
                         </TouchableOpacity>
-                      );
-                    })}
-                  </ScrollView>
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  {/* Departures list */}
+                  <View style={styles.departuresListContainer}>
+                    {loadingDepartures ? (
+                      <ActivityIndicator color={colors.glowCyan} style={{ padding: 20 }} />
+                    ) : departuresError ? (
+                      <Text style={styles.emptyArrivals}>{departuresError}</Text>
+                    ) : departuresList.length === 0 ? (
+                      <Text style={styles.emptyArrivals}>No departures found for this stop.</Text>
+                    ) : (
+                      <ScrollView nestedScrollEnabled>
+                        {departuresList.map((dep, i) => renderDepartureItem(dep, i))}
+                      </ScrollView>
+                    )}
+                  </View>
+
+                  <TouchableOpacity
+                    style={styles.refreshBtn}
+                    onPress={fetchDepartures}
+                    activeOpacity={0.75}
+                  >
+                    <Ionicons name="refresh-outline" size={14} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                    <Text style={styles.refreshBtnText}>Refresh</Text>
+                  </TouchableOpacity>
                 </View>
               )}
-
-              <View style={styles.quickSettingsRow}>
-                <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
-                  <Ionicons name="expand" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
-                  <Text style={styles.quickConfigText}>Radius: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity style={styles.quickConfigBtn} onPress={() => setShowSettings(true)}>
-                  <Ionicons name="git-branch" size={16} color={Theme.colors.glowCyan} style={{ marginRight: 6 }} />
-                  <Text style={styles.quickConfigText}>
-                    Line: {lineFilter ? lineFilter : 'Any Train'}
-                  </Text>
-                </TouchableOpacity>
-              </View>
 
             </View>
           )}
@@ -915,6 +1335,14 @@ export default function App() {
       />
 
     </SafeAreaView>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <MainApp />
+    </ThemeProvider>
   );
 }
 
@@ -970,551 +1398,768 @@ const DARK_MAP_STYLE = [
   }
 ];
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Theme.colors.background,
-  },
-  map: {
-    flex: 1,
-  },
-  markerWrapper: {
-    padding: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  markerContainer: {
-    backgroundColor: Theme.colors.background,
-    borderWidth: 2,
-    borderColor: Theme.colors.glowCyan,
-    borderRadius: 20,
-    width: 38,
-    height: 38,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...Theme.glowShadow(Theme.colors.glowCyan),
-  },
-  uiContainer: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    justifyContent: 'space-between',
-    padding: 16,
-    pointerEvents: 'box-none',
-  },
-  topHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: 'rgba(31, 40, 51, 0.85)',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: Theme.colors.border,
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    marginTop: Platform.OS === 'android' ? 30 : 10,
-    pointerEvents: 'auto',
-  },
-  brandTitle: {
-    color: Theme.colors.glowCyan,
-    fontSize: 20,
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  brandSubtitle: {
-    color: Theme.colors.textSecondary,
-    fontSize: 10,
-    fontWeight: '500',
-    marginTop: 2,
-  },
-  settingsIcon: {
-    padding: 6,
-    backgroundColor: 'rgba(255,255,255,0.05)',
-    borderRadius: 10,
-  },
-  bottomCard: {
-    backgroundColor: 'rgba(31, 40, 51, 0.95)',
-    borderRadius: 24,
-    borderWidth: 1.5,
-    borderColor: Theme.colors.border,
-    padding: 20,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.5,
-    shadowRadius: 16,
-    elevation: 10,
-    pointerEvents: 'auto',
-    marginBottom: Platform.OS === 'ios' ? 10 : 0,
-  },
-  // STATE 1 styles
-  activePanel: {
-    width: '100%',
-  },
-  activeHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  activeStatusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: Theme.colors.glowGreen,
-    marginRight: 6,
-    ...Theme.glowShadow(Theme.colors.glowGreen),
-  },
-  activeStatusText: {
-    color: Theme.colors.glowGreen,
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.8,
-  },
-  destinationName: {
-    color: Theme.colors.textPrimary,
-    fontSize: 22,
-    fontWeight: '800',
-    marginBottom: 10,
-  },
-  walkingHintBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(0, 230, 118, 0.08)',
-    borderWidth: 1,
-    borderColor: Theme.colors.glowGreen,
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    marginBottom: 14,
-    ...Theme.glowShadow(Theme.colors.glowGreen),
-  },
-  walkingHintText: {
-    color: Theme.colors.glowGreen,
-    fontSize: 12,
-    fontWeight: '700',
-    flex: 1,
-  },
-  statGrid: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 12,
-  },
-  statBox: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.2)',
-    borderWidth: 1,
-    borderColor: Theme.colors.border,
-    borderRadius: 12,
-    padding: 10,
-  },
-  statLabel: {
-    color: Theme.colors.textSecondary,
-    fontSize: 9,
-    fontWeight: '500',
-    marginTop: 5,
-  },
-  statVal: {
-    color: Theme.colors.textPrimary,
-    fontSize: 13,
-    fontWeight: '800',
-    marginTop: 3,
-  },
-  delayStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(0,0,0,0.15)',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    marginBottom: 16,
-  },
-  delayText: {
-    fontSize: 12,
-    fontWeight: '700',
-    marginLeft: 6,
-    flex: 1,
-  },
-  lineTag: {
-    color: Theme.colors.glowCyan,
-    fontSize: 11,
-    fontWeight: '800',
-    backgroundColor: 'rgba(102, 252, 241, 0.1)',
-    paddingVertical: 2,
-    paddingHorizontal: 8,
-    borderRadius: 6,
-  },
-  shareRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 2,
-  },
-  shareBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1.5,
-    borderColor: Theme.colors.glowCyan,
-    borderRadius: 14,
-    height: 50,
-    paddingHorizontal: 16,
-    backgroundColor: 'rgba(102, 252, 241, 0.06)',
-  },
-  shareBtnText: {
-    color: Theme.colors.glowCyan,
-    fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-  },
-  abortBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: Theme.colors.glowOrange,
-    borderRadius: 14,
-    height: 50,
-    ...Theme.glowShadow(Theme.colors.glowOrange),
-  },
-  abortBtnText: {
-    color: Theme.colors.background,
-    fontSize: 14,
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  // STATE 2 styles
-  selectionPanel: {
-    width: '100%',
-  },
-  panelHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  selectionTitle: {
-    color: Theme.colors.textSecondary,
-    fontSize: 12,
-    fontWeight: '700',
-    letterSpacing: 0.5,
-  },
-  cancelText: {
-    color: Theme.colors.glowOrange,
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  selectedStationName: {
-    color: Theme.colors.textPrimary,
-    fontSize: 22,
-    fontWeight: '800',
-    marginBottom: 10,
-  },
-  radiusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  radiusDetails: {
-    color: Theme.colors.glowCyan,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  radiusEditBtn: {
-    marginLeft: 10,
-    backgroundColor: 'rgba(102, 252, 241, 0.1)',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 6,
-  },
-  radiusEditBtnText: {
-    color: Theme.colors.glowCyan,
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  listHeader: {
-    color: Theme.colors.textSecondary,
-    fontSize: 12,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  arrivalsContainer: {
-    height: 160,
-    backgroundColor: 'rgba(0,0,0,0.25)',
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: Theme.colors.border,
-    padding: 8,
-    marginBottom: 16,
-  },
-  arrivalsScroll: {
-    flex: 1,
-  },
-  emptyArrivals: {
-    color: Theme.colors.textSecondary,
-    fontSize: 12,
-    textAlign: 'center',
-    padding: 20,
-  },
-  arrivalItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.02)',
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 6,
-    borderWidth: 1,
-    borderColor: 'transparent',
-  },
-  arrivalItemActive: {
-    borderColor: Theme.colors.glowCyan,
-    backgroundColor: 'rgba(102, 252, 241, 0.05)',
-  },
-  arrLineName: {
-    color: Theme.colors.textPrimary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  arrProv: {
-    color: Theme.colors.textSecondary,
-    fontSize: 10,
-    marginTop: 2,
-  },
-  arrTime: {
-    color: Theme.colors.textPrimary,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  arrDelay: {
-    color: Theme.colors.glowOrange,
-    fontSize: 10,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  arrOnTime: {
-    color: Theme.colors.glowGreen,
-    fontSize: 10,
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  startBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: Theme.colors.glowCyan,
-    borderRadius: 14,
-    height: 52,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
-  },
-  startBtnText: {
-    color: Theme.colors.background,
-    fontSize: 16,
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  // STATE 3 styles
-  idlePanel: {
-    width: '100%',
-  },
-  welcomeTitle: {
-    color: Theme.colors.textPrimary,
-    fontSize: 20,
-    fontWeight: '900',
-    marginBottom: 4,
-  },
-  welcomeSubtitle: {
-    color: Theme.colors.textSecondary,
-    fontSize: 11,
-    lineHeight: 16,
-    marginBottom: 16,
-  },
-  quickSettingsRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 12,
-  },
-  quickConfigBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.03)',
-    borderWidth: 1,
-    borderColor: Theme.colors.border,
-    borderRadius: 10,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-  },
-  quickConfigText: {
-    color: Theme.colors.textPrimary,
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  // Recent Destinations styles
-  recentsSection: {
-    marginBottom: 4,
-  },
-  recentsHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  recentsLabel: {
-    color: Theme.colors.textSecondary,
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 1,
-  },
-  recentsScroll: {
-    flexGrow: 0,
-  },
-  recentChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(102, 252, 241, 0.06)',
-    borderWidth: 1,
-    borderColor: 'rgba(102, 252, 241, 0.2)',
-    borderRadius: 20,
-    paddingVertical: 7,
-    paddingHorizontal: 13,
-    maxWidth: 160,
-  },
-  recentChipText: {
-    color: Theme.colors.textPrimary,
-    fontSize: 12,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-  favouriteRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.03)',
-    borderWidth: 1,
-    borderColor: Theme.colors.border,
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    marginBottom: 8,
-  },
-  favouriteIconWrap: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(102, 252, 241, 0.1)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 10,
-  },
-  favouriteRowText: {
-    color: Theme.colors.textPrimary,
-    fontSize: 13,
-    fontWeight: '600',
-    flex: 1,
-  },
-  // STATE 4 (Preview) styles
-  previewPanel: {
-    width: '100%',
-    paddingBottom: 4,
-  },
-  previewLoading: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 30,
-  },
-  previewLoadingText: {
-    color: Theme.colors.textSecondary,
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  previewInfo: {
-    marginTop: 8,
-  },
-  previewNameRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  previewSubAddress: {
-    color: Theme.colors.textSecondary,
-    fontSize: 12,
-    lineHeight: 18,
-    marginBottom: 20,
-    paddingLeft: 28,
-  },
-  previewButtonsRow: {
-    flexDirection: 'row',
-    gap: 12,
-    width: '100%',
-  },
-  previewCancelBtn: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1.5,
-    borderColor: Theme.colors.border,
-    borderRadius: 12,
-    height: 48,
-  },
-  previewCancelBtnText: {
-    color: Theme.colors.textSecondary,
-    fontSize: 13,
-    fontWeight: '800',
-    letterSpacing: 0.5,
-  },
-  previewConfirmBtn: {
-    flex: 1.5,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: Theme.colors.glowCyan,
-    borderRadius: 12,
-    height: 48,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
-  },
-  previewConfirmBtnText: {
-    color: Theme.colors.background,
-    fontSize: 13,
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  targetMarkerContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 40,
-    height: 40,
-  },
-  targetMarkerDot: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: Theme.colors.glowCyan,
-    borderWidth: 2,
-    borderColor: Theme.colors.background,
-    position: 'absolute',
-    ...Theme.glowShadow(Theme.colors.glowCyan),
-  },
-  targetMarkerPulse: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(102, 252, 241, 0.25)',
-    borderWidth: 1.5,
-    borderColor: Theme.colors.glowCyan,
-    position: 'absolute',
-  },
-  floatingButtonContainer: {
-    alignSelf: 'flex-end',
-    marginRight: 16,
-    marginBottom: 12,
-    pointerEvents: 'auto',
-  },
-  locateButton: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: 'rgba(31, 40, 51, 0.9)',
-    borderWidth: 1.5,
-    borderColor: Theme.colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...Theme.glowShadow(Theme.colors.glowCyan),
-  },
-});
+function getStyles(
+  colors: any,
+  isDark: boolean,
+  glassmorphism: (opacity?: number) => object,
+  glowShadow: (color: string) => object,
+) {
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: colors.background,
+    },
+    map: {
+      flex: 1,
+    },
+    markerWrapper: {
+      padding: 10,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    markerContainer: {
+      backgroundColor: colors.background,
+      borderWidth: 2,
+      borderColor: colors.glowCyan,
+      borderRadius: 20,
+      width: 38,
+      height: 38,
+      alignItems: 'center',
+      justifyContent: 'center',
+      ...glowShadow(colors.glowCyan),
+    },
+    uiContainer: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      justifyContent: 'space-between',
+      padding: 16,
+      pointerEvents: 'box-none',
+    },
+    topHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      ...glassmorphism(0.85),
+      borderRadius: 16,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingVertical: 12,
+      paddingHorizontal: 16,
+      marginTop: Platform.OS === 'android' ? 30 : 10,
+      pointerEvents: 'auto',
+    },
+    brandTitle: {
+      color: colors.glowCyan,
+      fontSize: 20,
+      fontWeight: '900',
+      letterSpacing: 0.5,
+    },
+    brandSubtitle: {
+      color: colors.textSecondary,
+      fontSize: 10,
+      fontWeight: '500',
+      marginTop: 2,
+    },
+    settingsIcon: {
+      padding: 6,
+      backgroundColor: 'rgba(255,255,255,0.05)',
+      borderRadius: 10,
+    },
+    bottomCard: {
+      ...glassmorphism(0.95),
+      borderRadius: 24,
+      borderWidth: 1.5,
+      borderColor: colors.border,
+      padding: 20,
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 12 },
+      shadowOpacity: 0.5,
+      shadowRadius: 16,
+      elevation: 10,
+      pointerEvents: 'auto',
+      marginBottom: Platform.OS === 'ios' ? 10 : 0,
+    },
+    // STATE 1 styles
+    activePanel: {
+      width: '100%',
+    },
+    activeHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginBottom: 8,
+    },
+    activeStatusDot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      backgroundColor: colors.glowGreen,
+      marginRight: 6,
+      ...glowShadow(colors.glowGreen),
+    },
+    activeStatusText: {
+      color: colors.glowGreen,
+      fontSize: 11,
+      fontWeight: '800',
+      letterSpacing: 0.8,
+    },
+    destinationName: {
+      color: colors.textPrimary,
+      fontSize: 22,
+      fontWeight: '800',
+      marginBottom: 10,
+    },
+    walkingHintBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(0, 230, 118, 0.08)',
+      borderWidth: 1,
+      borderColor: colors.glowGreen,
+      borderRadius: 12,
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      marginBottom: 14,
+      ...glowShadow(colors.glowGreen),
+    },
+    walkingHintText: {
+      color: colors.glowGreen,
+      fontSize: 12,
+      fontWeight: '700',
+      flex: 1,
+    },
+    statGrid: {
+      flexDirection: 'row',
+      gap: 8,
+      marginBottom: 12,
+    },
+    statBox: {
+      flex: 1,
+      backgroundColor: 'rgba(0,0,0,0.2)',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      padding: 10,
+    },
+    statLabel: {
+      color: colors.textSecondary,
+      fontSize: 9,
+      fontWeight: '500',
+      marginTop: 5,
+    },
+    statVal: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '800',
+      marginTop: 3,
+    },
+    delayStatusRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(0,0,0,0.15)',
+      borderRadius: 10,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+      marginBottom: 10,
+    },
+    delayText: {
+      fontSize: 12,
+      fontWeight: '700',
+      marginLeft: 6,
+      flex: 1,
+    },
+    lineTag: {
+      color: colors.glowCyan,
+      fontSize: 11,
+      fontWeight: '800',
+      backgroundColor: 'rgba(102, 252, 241, 0.1)',
+      paddingVertical: 2,
+      paddingHorizontal: 8,
+      borderRadius: 6,
+    },
+    // Sleep Sound styles
+    sleepSoundSection: {
+      marginBottom: 10,
+    },
+    sleepSoundHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginBottom: 8,
+    },
+    sleepSoundTitle: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '700',
+      letterSpacing: 0.5,
+    },
+    sleepSoundChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(255,255,255,0.04)',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 20,
+      paddingVertical: 6,
+      paddingHorizontal: 12,
+    },
+    sleepSoundChipActive: {
+      backgroundColor: colors.glowCyan,
+      borderColor: colors.glowCyan,
+    },
+    sleepSoundChipIcon: {
+      fontSize: 14,
+      marginRight: 5,
+    },
+    sleepSoundChipText: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '600',
+    },
+    sleepSoundChipTextActive: {
+      color: colors.background,
+    },
+    shareRow: {
+      flexDirection: 'row',
+      gap: 10,
+      marginTop: 2,
+    },
+    shareBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1.5,
+      borderColor: colors.glowCyan,
+      borderRadius: 14,
+      height: 50,
+      paddingHorizontal: 16,
+      backgroundColor: 'rgba(102, 252, 241, 0.06)',
+    },
+    shareBtnText: {
+      color: colors.glowCyan,
+      fontSize: 12,
+      fontWeight: '800',
+      letterSpacing: 0.5,
+    },
+    abortBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.glowOrange,
+      borderRadius: 14,
+      height: 50,
+      ...glowShadow(colors.glowOrange),
+    },
+    abortBtnText: {
+      color: colors.background,
+      fontSize: 14,
+      fontWeight: '900',
+      letterSpacing: 0.5,
+    },
+    // STATE 2 styles
+    selectionPanel: {
+      width: '100%',
+    },
+    panelHeaderRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: 6,
+    },
+    selectionTitle: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '700',
+      letterSpacing: 0.5,
+    },
+    cancelText: {
+      color: colors.glowOrange,
+      fontSize: 13,
+      fontWeight: '600',
+    },
+    selectedStationName: {
+      color: colors.textPrimary,
+      fontSize: 22,
+      fontWeight: '800',
+      marginBottom: 10,
+    },
+    radiusRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginBottom: 16,
+    },
+    radiusDetails: {
+      color: colors.glowCyan,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    radiusEditBtn: {
+      marginLeft: 10,
+      backgroundColor: 'rgba(102, 252, 241, 0.1)',
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: 6,
+    },
+    radiusEditBtnText: {
+      color: colors.glowCyan,
+      fontSize: 11,
+      fontWeight: '700',
+    },
+    listHeader: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '600',
+      marginBottom: 8,
+    },
+    arrivalsContainer: {
+      height: 160,
+      backgroundColor: 'rgba(0,0,0,0.25)',
+      borderRadius: 14,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 8,
+      marginBottom: 16,
+    },
+    arrivalsScroll: {
+      flex: 1,
+    },
+    emptyArrivals: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      textAlign: 'center',
+      padding: 20,
+    },
+    arrivalItem: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(255,255,255,0.02)',
+      borderRadius: 10,
+      padding: 10,
+      marginBottom: 6,
+      borderWidth: 1,
+      borderColor: 'transparent',
+    },
+    arrivalItemActive: {
+      borderColor: colors.glowCyan,
+      backgroundColor: 'rgba(102, 252, 241, 0.05)',
+    },
+    arrLineName: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    arrProv: {
+      color: colors.textSecondary,
+      fontSize: 10,
+      marginTop: 2,
+    },
+    arrTime: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    arrDelay: {
+      color: colors.glowOrange,
+      fontSize: 10,
+      fontWeight: '600',
+      marginTop: 2,
+    },
+    arrOnTime: {
+      color: colors.glowGreen,
+      fontSize: 10,
+      fontWeight: '600',
+      marginTop: 2,
+    },
+    startBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.glowCyan,
+      borderRadius: 14,
+      height: 52,
+      ...glowShadow(colors.glowCyan),
+    },
+    startBtnText: {
+      color: colors.background,
+      fontSize: 16,
+      fontWeight: '900',
+      letterSpacing: 0.5,
+    },
+    // STATE 3 styles
+    idlePanel: {
+      width: '100%',
+    },
+    welcomeTitle: {
+      color: colors.textPrimary,
+      fontSize: 20,
+      fontWeight: '900',
+      marginBottom: 4,
+    },
+    welcomeSubtitle: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      lineHeight: 16,
+      marginBottom: 10,
+    },
+    idleTabRow: {
+      flexDirection: 'row',
+      gap: 8,
+      marginBottom: 4,
+    },
+    idleTab: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1,
+      borderColor: colors.glowCyan,
+      borderRadius: 10,
+      paddingVertical: 7,
+      backgroundColor: 'rgba(102, 252, 241, 0.04)',
+    },
+    idleTabActive: {
+      backgroundColor: colors.glowCyan,
+    },
+    idleTabText: {
+      color: colors.glowCyan,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    idleTabTextActive: {
+      color: colors.background,
+    },
+    departuresTabContent: {
+      marginTop: 8,
+    },
+    departuresListContainer: {
+      height: 180,
+      backgroundColor: 'rgba(0,0,0,0.2)',
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 6,
+      marginBottom: 8,
+    },
+    departureItem: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 8,
+      paddingHorizontal: 8,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.border,
+    },
+    depLineAndIcon: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      minWidth: 60,
+    },
+    depLineBadge: {
+      backgroundColor: 'rgba(102, 252, 241, 0.12)',
+      borderRadius: 6,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+    },
+    depLineText: {
+      color: colors.glowCyan,
+      fontSize: 11,
+      fontWeight: '800',
+    },
+    depDirection: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '600',
+    },
+    depPlatform: {
+      color: colors.textSecondary,
+      fontSize: 10,
+    },
+    depScheduledTime: {
+      color: colors.textSecondary,
+      fontSize: 10,
+    },
+    depCountdown: {
+      color: colors.glowCyan,
+      fontSize: 14,
+      fontWeight: '900',
+    },
+    depDelayText: {
+      color: colors.glowOrange,
+      fontSize: 9,
+      fontWeight: '600',
+      marginTop: 2,
+    },
+    depOnTime: {
+      color: colors.glowGreen,
+      fontSize: 9,
+      fontWeight: '600',
+      marginTop: 2,
+    },
+    nearbyStopChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(102, 252, 241, 0.05)',
+      borderWidth: 1,
+      borderColor: colors.glowCyan,
+      borderRadius: 16,
+      paddingVertical: 5,
+      paddingHorizontal: 10,
+      maxWidth: 160,
+    },
+    nearbyStopChipActive: {
+      backgroundColor: colors.glowCyan,
+    },
+    nearbyStopChipText: {
+      color: colors.glowCyan,
+      fontSize: 11,
+      fontWeight: '600',
+      flexShrink: 1,
+    },
+    nearbyStopChipTextActive: {
+      color: colors.background,
+    },
+    nearbyStopDistance: {
+      color: colors.textSecondary,
+      fontSize: 9,
+    },
+    refreshBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      paddingVertical: 6,
+    },
+    refreshBtnText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '600',
+    },
+    quickSettingsRow: {
+      flexDirection: 'row',
+      gap: 8,
+      marginTop: 12,
+    },
+    quickConfigBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(255,255,255,0.03)',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+    },
+    quickConfigText: {
+      color: colors.textPrimary,
+      fontSize: 11,
+      fontWeight: '600',
+    },
+    // Recent Destinations styles
+    recentsSection: {
+      marginBottom: 4,
+    },
+    recentsHeaderRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginBottom: 8,
+    },
+    recentsLabel: {
+      color: colors.textSecondary,
+      fontSize: 10,
+      fontWeight: '700',
+      letterSpacing: 1,
+    },
+    recentsScroll: {
+      flexGrow: 0,
+    },
+    recentChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(102, 252, 241, 0.06)',
+      borderWidth: 1,
+      borderColor: 'rgba(102, 252, 241, 0.2)',
+      borderRadius: 20,
+      paddingVertical: 7,
+      paddingHorizontal: 13,
+      maxWidth: 160,
+    },
+    recentChipText: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '600',
+      flexShrink: 1,
+    },
+    favouriteRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(255,255,255,0.03)',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      marginBottom: 8,
+    },
+    favouriteIconWrap: {
+      width: 28,
+      height: 28,
+      borderRadius: 14,
+      backgroundColor: 'rgba(102, 252, 241, 0.1)',
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginRight: 10,
+    },
+    favouriteRowText: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '600',
+      flex: 1,
+    },
+    // STATE 4 (Preview) styles
+    previewPanel: {
+      width: '100%',
+      paddingBottom: 4,
+    },
+    previewLoading: {
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: 30,
+    },
+    previewLoadingText: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      fontWeight: '500',
+    },
+    previewInfo: {
+      marginTop: 8,
+    },
+    previewNameRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginBottom: 6,
+    },
+    previewSubAddress: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 18,
+      marginBottom: 20,
+      paddingLeft: 28,
+    },
+    previewButtonsRow: {
+      flexDirection: 'row',
+      gap: 12,
+      width: '100%',
+    },
+    previewCancelBtn: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1.5,
+      borderColor: colors.border,
+      borderRadius: 12,
+      height: 48,
+    },
+    previewCancelBtnText: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      fontWeight: '800',
+      letterSpacing: 0.5,
+    },
+    previewConfirmBtn: {
+      flex: 1.5,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.glowCyan,
+      borderRadius: 12,
+      height: 48,
+      ...glowShadow(colors.glowCyan),
+    },
+    previewConfirmBtnText: {
+      color: colors.background,
+      fontSize: 13,
+      fontWeight: '900',
+      letterSpacing: 0.5,
+    },
+    targetMarkerContainer: {
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: 40,
+      height: 40,
+    },
+    targetMarkerDot: {
+      width: 14,
+      height: 14,
+      borderRadius: 7,
+      backgroundColor: colors.glowCyan,
+      borderWidth: 2,
+      borderColor: colors.background,
+      position: 'absolute',
+      ...glowShadow(colors.glowCyan),
+    },
+    targetMarkerPulse: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
+      backgroundColor: 'rgba(102, 252, 241, 0.25)',
+      borderWidth: 1.5,
+      borderColor: colors.glowCyan,
+      position: 'absolute',
+    },
+    floatingButtonContainer: {
+      alignSelf: 'flex-end',
+      marginRight: 16,
+      marginBottom: 12,
+      pointerEvents: 'auto',
+    },
+    locateButton: {
+      width: 48,
+      height: 48,
+      borderRadius: 24,
+      ...glassmorphism(0.9),
+      borderWidth: 1.5,
+      borderColor: colors.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+      ...glowShadow(colors.glowCyan),
+    },
+    // Route node markers for transit stops along polyline
+    routeNodeCircleOuter: {
+      width: 14,
+      height: 14,
+      borderRadius: 7,
+      backgroundColor: 'rgba(102, 252, 241, 0.2)',
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1,
+      borderColor: colors.glowCyan,
+    },
+    routeNodeCircleInner: {
+      width: 6,
+      height: 6,
+      borderRadius: 3,
+      backgroundColor: colors.glowCyan,
+    },
+    // Nearby stop markers on map
+    nearbyStopMarkerWrapper: {
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    nearbyStopMarker: {
+      width: 24,
+      height: 24,
+      borderRadius: 12,
+      backgroundColor: 'rgba(31, 40, 51, 0.9)',
+      borderWidth: 1.5,
+      borderColor: colors.glowCyan,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    nearbyStopMarkerActive: {
+      backgroundColor: colors.glowCyan,
+    },
+  });
+}

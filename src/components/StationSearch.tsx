@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { DBStation, dbApi } from '../services/dbApi';
-import { Theme } from '../theme/colors';
+import { useTheme } from '../theme/ThemeContext';
 
 interface StationSearchProps {
   onSelectStation: (station: DBStation) => void;
@@ -24,11 +24,25 @@ export const StationSearch: React.FC<StationSearchProps> = ({
   placeholder = 'Search any address, shop, or station...',
   userCoords,
 }) => {
+  const { colors, glowShadow } = useTheme();
+  const styles = getStyles(colors, glowShadow);
+  
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<DBStation[]>([]);
   const [loading, setLoading] = useState(false);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const searchTimeout = useRef<any>(null);
+
+  // Monitor keyboard visibility to dynamically adapt dropdown sizing
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   // Debounced search trigger
   useEffect(() => {
@@ -72,7 +86,7 @@ export const StationSearch: React.FC<StationSearchProps> = ({
   const getCategoryIconDetails = (category?: 'transit' | 'address' | 'poi') => {
     switch (category) {
       case 'transit':
-        return { name: 'train-outline' as const, color: Theme.colors.glowCyan };
+        return { name: 'train-outline' as const, color: colors.glowCyan };
       case 'address':
         return { name: 'business-outline' as const, color: '#FF7F50' }; // glow orange
       case 'poi':
@@ -84,26 +98,26 @@ export const StationSearch: React.FC<StationSearchProps> = ({
   return (
     <View style={styles.container}>
       <View style={[styles.searchBar, showDropdown && styles.activeSearch]}>
-        <Ionicons name="search" size={20} color={Theme.colors.glowCyan} style={styles.searchIcon} />
+        <Ionicons name="search" size={20} color={colors.glowCyan} style={styles.searchIcon} />
         <TextInput
           style={styles.input}
           value={query}
           onChangeText={setQuery}
           placeholder={placeholder}
-          placeholderTextColor={Theme.colors.textSecondary}
+          placeholderTextColor={colors.textSecondary}
           onFocus={() => query.trim().length >= 3 && setShowDropdown(true)}
         />
         {query.length > 0 && (
           <TouchableOpacity onPress={clearSearch} style={styles.clearButton}>
-            <Ionicons name="close-circle" size={18} color={Theme.colors.textSecondary} />
+            <Ionicons name="close-circle" size={18} color={colors.textSecondary} />
           </TouchableOpacity>
         )}
       </View>
 
       {showDropdown && (
-        <View style={styles.dropdown}>
+        <View style={[styles.dropdown, keyboardVisible && { maxHeight: 180 }]}>
           {loading ? (
-            <ActivityIndicator color={Theme.colors.glowCyan} style={styles.loader} />
+            <ActivityIndicator color={colors.glowCyan} style={styles.loader} />
           ) : results.length === 0 ? (
             <Text style={styles.emptyText}>No matching places found.</Text>
           ) : (
@@ -124,7 +138,7 @@ export const StationSearch: React.FC<StationSearchProps> = ({
                       <Text style={styles.itemName} numberOfLines={1}>{item.name}</Text>
                       <Text style={styles.itemSubName} numberOfLines={1}>{item.subAddress}</Text>
                     </View>
-                    <Ionicons name="chevron-forward" size={14} color={Theme.colors.muted} />
+                    <Ionicons name="chevron-forward" size={14} color={colors.muted} />
                   </TouchableOpacity>
                 );
               }}
@@ -136,7 +150,7 @@ export const StationSearch: React.FC<StationSearchProps> = ({
   );
 };
 
-const styles = StyleSheet.create({
+const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   container: {
     zIndex: 999,
     width: '100%',
@@ -144,10 +158,10 @@ const styles = StyleSheet.create({
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: Theme.colors.cardBg,
+    backgroundColor: colors.cardBg,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: Theme.colors.border,
+    borderColor: colors.border,
     paddingHorizontal: 16,
     height: 54,
     shadowColor: '#000',
@@ -157,15 +171,15 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   activeSearch: {
-    borderColor: Theme.colors.glowCyan,
-    ...Theme.glowShadow(Theme.colors.glowCyan),
+    borderColor: colors.glowCyan,
+    ...glowShadow(colors.glowCyan),
   },
   searchIcon: {
     marginRight: 10,
   },
   input: {
     flex: 1,
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 15,
     fontWeight: '500',
     height: '100%',
@@ -174,17 +188,14 @@ const styles = StyleSheet.create({
     padding: 4,
   },
   dropdown: {
-    position: 'absolute',
-    bottom: 60,
-    left: 0,
-    right: 0,
-    backgroundColor: 'rgba(31, 40, 51, 0.95)',
+    backgroundColor: colors.cardBg,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: Theme.colors.glowCyan + '30',
-    maxHeight: 280,
+    borderColor: colors.glowCyan + '30',
+    maxHeight: 200,
+    marginTop: 8,
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: -12 },
+    shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.5,
     shadowRadius: 16,
     elevation: 10,
@@ -194,7 +205,7 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   emptyText: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     textAlign: 'center',
     padding: 20,
     fontSize: 14,
@@ -208,7 +219,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     paddingHorizontal: 16,
     borderBottomWidth: 0.5,
-    borderBottomColor: Theme.colors.border + '50',
+    borderBottomColor: colors.border + '50',
   },
   itemIcon: {
     marginRight: 12,
@@ -217,12 +228,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   itemName: {
-    color: Theme.colors.textPrimary,
+    color: colors.textPrimary,
     fontSize: 14,
     fontWeight: '600',
   },
   itemSubName: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 11,
     marginTop: 2,
   },

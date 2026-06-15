@@ -21,10 +21,71 @@ export interface DBArrival {
   provenance: string | null;  // Origin
 }
 
+/** A single stop/station in a HAFAS trip's stopover sequence */
+export interface DBTripStop {
+  stationId: string;
+  name: string;
+  /** Planned arrival at this stop (ISO string), null for origin */
+  plannedArrival: string | null;
+  /** Planned departure at this stop (ISO string), null for terminus */
+  plannedDeparture: string | null;
+  /** Stop sequence index from the HAFAS response */
+  sequence: number;
+  location?: {
+    latitude: number;
+    longitude: number;
+  };
+}
+
+export interface DBNearbyStop {
+  id: string;
+  name: string;
+  location: {
+    latitude: number;
+    longitude: number;
+  };
+  distance: number;
+}
+
+export interface DBDeparture {
+  tripId: string;
+  line: {
+    name: string;
+    product: string;
+  };
+  when: string | null;         // Real-time departure ISO string
+  plannedWhen: string;        // Scheduled departure ISO string
+  delay: number | null;       // Delay in seconds
+  direction: string;          // Destination / Direction of train
+  platform: string | null;    // Platform / Track
+}
+
 // Route all transit requests to the fast and highly stable VBB HAFAS API
 const VBB_BASE_URL = 'https://v6.vbb.transport.rest';
 // Route global address/autocomplete requests to the Photon OSM API
 const PHOTON_BASE_URL = 'https://photon.komoot.io/api';
+
+/**
+ * Standard fetch wrapper with custom timeout abort controller to prevent infinite loading spinners.
+ */
+const fetchWithTimeout = async (url: string, options: RequestInit = {}, timeoutMs = 8000): Promise<Response> => {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal as any,
+    });
+    clearTimeout(id);
+    return response;
+  } catch (error: any) {
+    clearTimeout(id);
+    if (error.name === 'AbortError') {
+      throw new Error('Network request timed out');
+    }
+    throw error;
+  }
+};
 
 export const dbApi = {
   /**
@@ -48,7 +109,7 @@ export const dbApi = {
    */
   async resolveHafasIdByName(name: string): Promise<string | null> {
     try {
-      const response = await fetch(`${VBB_BASE_URL}/locations?query=${encodeURIComponent(name)}&limit=1`);
+      const response = await fetchWithTimeout(`${VBB_BASE_URL}/locations?query=${encodeURIComponent(name)}&limit=1`);
       if (response.ok) {
         const data = await response.json();
         const locations = Array.isArray(data) ? data : Object.values(data);
@@ -72,7 +133,7 @@ export const dbApi = {
 
     try {
       // Fetch autocomplete results with location bias prioritized
-      const response = await fetch(`${PHOTON_BASE_URL}/?q=${encodeURIComponent(query)}&limit=8&lang=en${locationBias}`);
+      const response = await fetchWithTimeout(`${PHOTON_BASE_URL}/?q=${encodeURIComponent(query)}&limit=8&lang=en${locationBias}`);
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       
       const data = await response.json();
@@ -164,7 +225,7 @@ export const dbApi = {
     const cleanId = dbApi.sanitizeStationId(stationId);
 
     try {
-      const response = await fetch(`${VBB_BASE_URL}/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`);
+      const response = await fetchWithTimeout(`${VBB_BASE_URL}/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`);
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       
       const data = await response.json();
@@ -192,9 +253,119 @@ export const dbApi = {
     }));
   },
 
+  /**
+   * Fetches the full ordered stop sequence for a HAFAS trip.
+   * Uses VBB /trips/{tripId}?stopovers=true endpoint.
+   * Returns an empty array if the tripId is unavailable or the request fails.
+   */
+  async getTripStops(tripId: string): Promise<DBTripStop[]> {
+    if (!tripId) return [];
+    try {
+      const response = await fetchWithTimeout(`${VBB_BASE_URL}/trips/${encodeURIComponent(tripId)}?stopovers=true`);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+
+      // VBB returns { trip: { stopovers: [...] } }
+      const stopovers: any[] = data?.trip?.stopovers ?? data?.stopovers ?? [];
+      if (!Array.isArray(stopovers)) return [];
+
+      return stopovers.map((s: any, idx: number) => ({
+        stationId: s.stop?.id ?? s.station?.id ?? '',
+        name: s.stop?.name ?? s.station?.name ?? 'Unknown',
+        plannedArrival: s.plannedArrival ?? null,
+        plannedDeparture: s.plannedDeparture ?? null,
+        sequence: idx,
+        location: s.stop?.location
+          ? { latitude: s.stop.location.latitude, longitude: s.stop.location.longitude }
+          : undefined,
+      }));
+    } catch (error) {
+      console.warn('[dbApi] getTripStops failed — falling back gracefully:', error);
+      return [];
+    }
+  },
+
+  async getNearbyStops(latitude: number, longitude: number, distance = 1000, results = 15): Promise<DBNearbyStop[]> {
+    try {
+      const response = await fetchWithTimeout(
+        `${VBB_BASE_URL}/locations/nearby?latitude=${latitude}&longitude=${longitude}&distance=${distance}&results=${results}`
+      );
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+      const list = Array.isArray(data) ? data : [];
+      return list
+        .filter((item: any) => item.type === 'stop' || item.type === 'station')
+        .map((item: any) => ({
+          id: item.id || '',
+          name: item.name || '',
+          location: {
+            latitude: item.location?.latitude || 0,
+            longitude: item.location?.longitude || 0,
+          },
+          distance: typeof item.distance === 'number' ? item.distance : 0,
+        }));
+    } catch (error) {
+      console.error('[dbApi] getNearbyStops failed:', error);
+      return [];
+    }
+  },
+
+  async getStationDepartures(stationId: string, durationMinutes = 90, results = 15): Promise<DBDeparture[]> {
+    if (!stationId) return [];
+    const cleanId = dbApi.sanitizeStationId(stationId);
+    try {
+      const response = await fetchWithTimeout(`${VBB_BASE_URL}/stops/${cleanId}/departures?duration=${durationMinutes}&results=${results}`);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+      const departuresList = data.departures || data || [];
+      if (!Array.isArray(departuresList)) return [];
+
+      return departuresList.map((item: any) => ({
+        tripId: item.tripId || '',
+        line: {
+          name: item.line?.name || 'Train',
+          product: item.line?.product || 'unknown',
+        },
+        when: item.when || null,
+        plannedWhen: item.plannedWhen || item.when || '',
+        delay: typeof item.delay === 'number' ? item.delay : null,
+        direction: item.direction || 'Unknown Direction',
+        platform: item.platform || null,
+      }));
+    } catch (error) {
+      console.error(`[dbApi] getStationDepartures failed for ${stationId}:`, error);
+      return [];
+    }
+  },
+
+  async getCarRoute(
+    startLat: number,
+    startLon: number,
+    endLat: number,
+    endLon: number
+  ): Promise<Array<{ latitude: number; longitude: number }>> {
+    try {
+      const response = await fetchWithTimeout(
+        `https://router.project-osrm.org/route/v1/driving/${startLon},${startLat};${endLon},${endLat}?overview=full&geometries=geojson`
+      );
+      if (!response.ok) throw new Error(`OSRM status: ${response.status}`);
+      const data = await response.json();
+      const coords = data?.routes?.[0]?.geometry?.coordinates;
+      if (Array.isArray(coords)) {
+        return coords.map((c: any) => ({
+          latitude: c[1],
+          longitude: c[0],
+        }));
+      }
+    } catch (e) {
+      console.warn('[dbApi] Failed to fetch OSRM driving route:', e);
+    }
+    return [];
+  },
+
   async reverseGeocode(latitude: number, longitude: number): Promise<DBStation | null> {
     try {
-      const response = await fetch(`${PHOTON_BASE_URL.replace('/api', '')}/reverse?lat=${latitude}&lon=${longitude}`);
+      const response = await fetchWithTimeout(`${PHOTON_BASE_URL.replace('/api', '')}/reverse?lat=${latitude}&lon=${longitude}`);
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const data = await response.json();
       const stations = dbApi.parseStations(data);

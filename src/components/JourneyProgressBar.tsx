@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { View, Text, Animated, StyleSheet } from 'react-native';
-import { Theme } from '../theme/colors';
+import { useTheme } from '../theme/ThemeContext';
 
 interface JourneyProgressBarProps {
   /** 0–100 percentage value */
@@ -8,6 +8,9 @@ interface JourneyProgressBarProps {
 }
 
 export const JourneyProgressBar: React.FC<JourneyProgressBarProps> = ({ progressPercent }) => {
+  const { colors } = useTheme();
+  const styles = getStyles(colors);
+
   const animatedWidth = useRef(new Animated.Value(0)).current;
 
   const clampedPercent = Math.min(100, Math.max(0, progressPercent));
@@ -27,10 +30,10 @@ export const JourneyProgressBar: React.FC<JourneyProgressBarProps> = ({ progress
 
   // Color shifts from muted gray at 0% → cyan at 50% → green at 100%
   const barColor = clampedPercent >= 80
-    ? Theme.colors.glowGreen
+    ? colors.glowGreen
     : clampedPercent >= 40
-      ? Theme.colors.glowCyan
-      : Theme.colors.accent;
+      ? colors.glowCyan
+      : colors.accent;
 
   return (
     <View style={styles.wrapper}>
@@ -57,7 +60,7 @@ export const JourneyProgressBar: React.FC<JourneyProgressBarProps> = ({ progress
   );
 };
 
-const styles = StyleSheet.create({
+const getStyles = (colors: any) => StyleSheet.create({
   wrapper: {
     marginBottom: 14,
   },
@@ -68,7 +71,7 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   label: {
-    color: Theme.colors.textSecondary,
+    color: colors.textSecondary,
     fontSize: 10,
     fontWeight: '600',
     letterSpacing: 0.4,
