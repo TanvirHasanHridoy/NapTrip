@@ -31,10 +31,16 @@ const notifee: typeof NotifeeType | null = notifeeModule?.default ?? null;
 export const isNotifeeAvailable = notifee !== null;
 
 export const ALARM_CHANNEL_ID = 'naptrip-alarm';
+/** Quiet, ongoing trip progress (task 3.3) */
+export const PROGRESS_CHANNEL_ID = 'naptrip-progress';
+/** Gentle "get ready" heads-up before the main alarm (task 3.1) */
+export const PRE_ALARM_CHANNEL_ID = 'naptrip-pre-alarm';
 /** Notification ids */
 export const ALARM_NOTIFICATION_ID = 'naptrip-alarm';
 export const SNOOZE_TRIGGER_ID = 'naptrip-snooze';
 export const ARRIVAL_BACKUP_TRIGGER_ID = 'naptrip-arrival-backup';
+export const PROGRESS_NOTIFICATION_ID = 'naptrip-progress';
+export const PRE_ALARM_NOTIFICATION_ID = 'naptrip-pre-alarm';
 /** Notification action ids */
 export const SNOOZE_ACTION_ID = 'snooze';
 
@@ -57,6 +63,21 @@ function ensureChannels(): Promise<void> {
           bypassDnd: true,
           lights: true,
           lightColor: '#66FCF1',
+        });
+        await notifee.createChannel({
+          id: PROGRESS_CHANNEL_ID,
+          name: 'Trip progress',
+          description: 'Stops or minutes left on your current trip',
+          importance: notifeeModule.AndroidImportance.LOW,
+          vibration: false,
+        });
+        await notifee.createChannel({
+          id: PRE_ALARM_CHANNEL_ID,
+          name: 'Get-ready reminders',
+          description: 'A gentle heads-up shortly before the wake-up alarm',
+          importance: notifeeModule.AndroidImportance.HIGH,
+          vibration: true,
+          vibrationPattern: [200, 300, 200, 300],
         });
       } else if (Platform.OS === 'android') {
         await Notifications.setNotificationChannelAsync(EXPO_FALLBACK_CHANNEL_ID, {
@@ -179,13 +200,65 @@ export const alarmNotification = {
     }
   },
 
-  /** Removes the ringing notification and every pending backup. */
+  /** Removes the ringing notification, every pending backup and the trip notifications. */
   async cancelAll() {
     await Promise.all([
       this.cancel(ALARM_NOTIFICATION_ID),
       this.cancel(SNOOZE_TRIGGER_ID),
       this.cancel(ARRIVAL_BACKUP_TRIGGER_ID),
+      this.cancel(PROGRESS_NOTIFICATION_ID),
+      this.cancel(PRE_ALARM_NOTIFICATION_ID),
     ]);
+  },
+
+  /**
+   * Shows or updates the quiet ongoing "3 stops · ~6 min to X" notification.
+   * Needs Notifee (real build); a no-op in Expo Go.
+   */
+  async showProgress(title: string, body: string) {
+    if (!notifee || !notifeeModule) return;
+    await ensureChannels();
+    try {
+      await notifee.displayNotification({
+        id: PROGRESS_NOTIFICATION_ID,
+        title,
+        body,
+        android: {
+          channelId: PROGRESS_CHANNEL_ID,
+          ongoing: true,
+          onlyAlertOnce: true,
+          autoCancel: false,
+          pressAction: { id: 'default' },
+          color: '#45A29E',
+        },
+      });
+    } catch (e) {
+      console.warn('[alarmNotification] Failed to update progress:', e);
+    }
+  },
+
+  /** A short, gentle heads-up before the main alarm. */
+  async showPreAlarm(destinationName: string, text: string) {
+    await ensureChannels();
+    const title = `Get ready: ${destinationName || 'your stop'}`;
+    try {
+      if (notifee) {
+        await notifee.displayNotification({
+          id: PRE_ALARM_NOTIFICATION_ID,
+          title,
+          body: text,
+          android: { channelId: PRE_ALARM_CHANNEL_ID, pressAction: { id: 'default' }, color: '#45A29E' },
+        });
+        return;
+      }
+      await Notifications.scheduleNotificationAsync({
+        identifier: PRE_ALARM_NOTIFICATION_ID,
+        content: { title, body: text },
+        trigger: Platform.OS === 'android' ? { channelId: EXPO_FALLBACK_CHANNEL_ID } : null,
+      });
+    } catch (e) {
+      console.warn('[alarmNotification] Failed to show pre-alarm:', e);
+    }
   },
 
   /**

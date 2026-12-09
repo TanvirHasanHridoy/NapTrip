@@ -98,6 +98,11 @@ Observed on 2026-12-09: `v6.vbb.transport.rest` accepted connections but **every
 - **Coverage limit:** BVG mainly covers Berlin. Outside Berlin, during a VBB outage, the app falls back to GPS-only.
 - **Not done yet:** Transitous as a third provider. It uses different ids and a different API (MOTIS), so it needs an adapter. Its usage policy also requires a `User-Agent` with contact details and visible attribution.
 
+### Phase 4 additions (Dec 2026)
+- Car routes fall back from `router.project-osrm.org` to FOSSGIS (`routing.openstreetmap.de/routed-car`). Same OSRM API; identical routes in testing.
+- Search falls back from Photon to the transit API's `/locations` (stops, addresses, POIs). It mainly covers Berlin/Brandenburg. BVG returns some address names double-encoded ("TorstraÃŸe"); `fixMojibake` repairs them.
+- Responses are cached per endpoint. A provider is skipped after one timeout or two 5xx/429 (60 s, doubling to 10 min). Requests are rate-limited to 60/min per provider.
+
 ## 5. Recommendation
 
 1. **Fix the bugs in §2 first** (id mismatch, `null` delay treated as on time, real-time stopovers, faster polling near the end). Most of the real-time value is already in the VBB data and is being lost.

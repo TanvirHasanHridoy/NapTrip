@@ -193,6 +193,22 @@ Each task lists **Files**, **What to do** and **Done when**. API findings and fa
 
 ## Phase 3: Features that make it more useful
 
+**Status (Dec 2026):** code done for 3.1–3.4, 3.6 and 3.7. Not yet verified on a device.
+The trigger, pre-alarm, missed-stop and history logic was tested by running the real
+`AlarmEngine` under Node with stubbed native modules (23 scenarios pass). Route geometry
+was tested against the live API.
+
+| Task | Status | Where | Notes |
+|---|---|---|---|
+| 3.1 Stops / minutes triggers + pre-alarm | ✅ code | `alarmEngine.ts` (`TripTrigger`, `evaluateTriggers`), `TriggerPicker.tsx` | Stops needs a selected train, otherwise distance is used. Minutes uses the live arrival, else GPS speed. GPS rings within 400 m as a safety net. Stops mode polls every 60 s. The OS backup alarm uses the minutes lead. |
+| 3.2 Missed-stop detection | ✅ code | `evaluateTriggers` | Rings with "Check your stop!" when you got within max(1 km, 1.5 × radius), moved ≥ 300 m back, and are at vehicle speed (≥ 4 m/s). Requires real progress towards the stop first. Fires once per trip. |
+| 3.3 Live progress notification | ✅ code | `alarmNotification.showProgress` | Low-importance ongoing notification, updated at most every 20 s. Needs Notifee (real build). It is separate from the location service notification. |
+| 3.4 Saved commutes | ✅ code | `commutes.ts`, App "My commutes" | "Save as commute" stores destination, line and trigger. One tap picks the next train on that line and opens the checklist. Long-press removes. Max 6. |
+| 3.5 Multi-leg journeys | ⏸ deferred | — | Needs a journey planner screen (`/journeys`). Its own project. |
+| 3.6 Real transit geometry | ✅ code | `dbApi.getTripPolyline`, `loadRouteGeometry` | Selected train: real track cut at the destination (last match, for circle lines). Car trips: OSRM. Transit without a train: dashed straight line. Also reloaded after restore. |
+| 3.7 Trip history | ✅ code | `tripHistory.ts`, `HistoryModal.tsx` (clock icon in header) | Local only, last 100 trips. Records outcome, trigger, duration, snoozes and missed stop. |
+| 3.8 Nice to have | ⏸ not started | — | |
+
 ### 3.1 Stop-based and time-based triggers
 - Trigger modes: **Distance** (today), **Stops before** (1–3, transit with a tripId), and **Minutes before** (based on real-time arrival or speed ETA).
 - Optional **pre-alarm**: a gentle vibration at, say, 2 stops or 5 min before, followed by the main alarm.
@@ -226,6 +242,20 @@ Each task lists **Files**, **What to do** and **Done when**. API findings and fa
 ---
 
 ## Phase 4: Data layer resilience (see 02-api-assessment.md)
+
+**Status (Dec 2026):** code done, not yet verified on a device. The pool, cache and
+network logic is covered by 24 unit tests. The engine's offline behaviour is covered by
+4 more engine scenarios (27 in total). Everything was also run against the live services
+during the ongoing VBB outage.
+
+| Task | Status | Where | Notes |
+|---|---|---|---|
+| 4.1 Provider abstraction | ✅ code (lighter version) | `src/services/net/`, provider lists at the top of `dbApi.ts` | Transit, routing and geocoding each have an ordered provider list behind a `ProviderPool`. Adding a compatible fallback is one line. `dbApi` keeps its name to avoid touching every caller. |
+| 4.2 Caching, throttling, retries | ✅ code | `net/cache.ts`, `net/providerPool.ts`, `net/http.ts` | Per-endpoint TTL cache with request de-duplication. Stop ids and reverse geocoding are kept in AsyncStorage. Stale results are served on errors (except live departures/arrivals). Rate limit is 60/min per transit provider. Circuit breaker: one timeout or two 5xx/429 skip a provider for 60 s, doubling up to 10 min. Up to 2 backoff retries on 429/5xx, honouring Retry-After. New fallbacks: FOSSGIS OSRM for car routes; the transit API's own search when Photon fails. Polling stops while the app is in the background, nearby stops are keyed on ~100 m cells, and search is already debounced (400 ms). |
+| 4.3 Offline behaviour | ✅ code | `net/network.ts` (expo-network), `alarmEngine.runTimeBasedChecks` | No requests while offline (instant failure, no breaker damage). Quiet offline banners on the home and trip screens. "Live … · N min ago" when data is old. The timetable backup and minutes trigger keep running from the last known arrival time. In stops mode, a stop count older than 3 min falls back to time (≈ 2 min per stop). |
+
+Still open: a contact URL in the User-Agent (your call: it identifies you to the API operators).
+`expo-network` is a new native module, so it needs a new build.
 
 ### 4.1 Provider abstraction
 - Rename `dbApi` to `transitApi` and split it into interfaces:

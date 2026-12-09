@@ -71,8 +71,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "e9989ce4-83b8-44c0-8d77-57e89914d731"
+        "projectId": "94204fa7-113c-459b-b136-eb2cac0ffb14"
       }
-    }
+    },
+    "owner": "th.hridoy2013"
   }
 }

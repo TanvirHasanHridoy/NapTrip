@@ -14,6 +14,7 @@ import {
   Keyboard,
   Alert,
   Share,
+  AppState,
 } from 'react-native';
 import MapView, { Marker, Circle, Polyline } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
@@ -21,7 +22,11 @@ import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useTheme, ThemeProvider } from './src/theme/ThemeContext';
-import { AlarmEngine, TripState, SLEEP_SOUND_OPTIONS } from './src/services/alarmEngine';
+import { AlarmEngine, TripState, SLEEP_SOUND_OPTIONS, TripTrigger, DEFAULT_TRIGGER, describeTrigger } from './src/services/alarmEngine';
+import { commutes, Commute, lineMatches } from './src/services/commutes';
+import { TriggerPicker } from './src/components/TriggerPicker';
+import { HistoryModal } from './src/components/HistoryModal';
+import { useIsOnline } from './src/services/net/network';
 import { dbApi, DBStation, DBArrival, DBNearbyStop, DBDeparture } from './src/services/dbApi';
 import { StationSearch } from './src/components/StationSearch';
 import { AlarmOverlay } from './src/components/AlarmOverlay';
@@ -30,24 +35,42 @@ import { JourneyProgressBar } from './src/components/JourneyProgressBar';
 import { OnboardingModal } from './src/components/OnboardingModal';
 import { ReadinessSheet } from './src/components/ReadinessSheet';
 import { SleepScreen } from './src/components/SleepScreen';
-import Slider from '@react-native-community/slider';
 import { alarmNotification } from './src/services/alarmNotification';
 
 const RADIUS_STORAGE_KEY = 'naptrip_wake_radius';
+const TRIGGER_STORAGE_KEY = 'naptrip_wake_trigger';
+/** " · 6 min ago" when live data is older than 2 minutes */
+function liveAgeSuffix(at: number | null): string {
+  if (!at) return '';
+  const min = Math.floor((Date.now() - at) / 60000);
+  return min >= 2 ? ` · ${min} min ago` : '';
+}
+
 const RADIUS_MIN = 300;
 const RADIUS_MAX = 10000;
 /** Typical speeds used for the "≈ N min before arrival" hint (m/s) */
 const TYPICAL_SPEED_TRANSIT_MPS = 11; // ~40 km/h average incl. stops
 const TYPICAL_SPEED_ROAD_MPS = 14;    // ~50 km/h
 
-function formatRadius(meters: number): string {
-  return meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${Math.round(meters)} m`;
-}
 
 function MainApp() {
   const { colors, isDark, glassmorphism, glowShadow } = useTheme();
   const styles = getStyles(colors, isDark, glassmorphism, glowShadow);
   const [tripState, setTripState] = useState<TripState>(AlarmEngine.getState());
+  // Connectivity and foreground state (task 4.3 / 4.2: no polling in the background)
+  const isOnline = useIsOnline();
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (s) => setAppActive(s === 'active'));
+    return () => sub.remove();
+  }, []);
+  // Re-render once a minute so "live data N min ago" stays current
+  const [, setClockTick] = useState(0);
+  useEffect(() => {
+    if (!tripState.isTripRunning) return;
+    const t = setInterval(() => setClockTick((n) => n + 1), 60 * 1000);
+    return () => clearInterval(t);
+  }, [tripState.isTripRunning]);
   const [currentLocation, setCurrentLocation] = useState<Location.LocationObject | null>(null);
   /** Tracks the software keyboard height on Android for manual bottom-card lift */
   const [keyboardHeight, setKeyboardHeight] = useState(0);
@@ -59,6 +82,8 @@ function MainApp() {
   const [selectedArrival, setSelectedArrival] = useState<DBArrival | null>(null);
   /** VBB stop id resolved for the selected destination (Photon ids don't work with VBB) */
   const [resolvedStopId, setResolvedStopId] = useState<string | null>(null);
+  /** Id of the station whose arrivals finished loading (for one-tap commutes) */
+  const [arrivalsLoadedFor, setArrivalsLoadedFor] = useState<string | null>(null);
   /** Pre-trip readiness checklist */
   const [showReadiness, setShowReadiness] = useState(false);
   /** Dimmed full-screen "sleep screen" during a trip */
@@ -155,6 +180,26 @@ function MainApp() {
   };
   const [lineFilter, setLineFilter] = useState('');
 
+  // What wakes the user (task 3.1), remembered between trips
+  const [trigger, setTrigger] = useState<TripTrigger>(DEFAULT_TRIGGER);
+  useEffect(() => {
+    AsyncStorage.getItem(TRIGGER_STORAGE_KEY)
+      .then((raw) => { if (raw) setTrigger({ ...DEFAULT_TRIGGER, ...JSON.parse(raw) }); })
+      .catch(() => {});
+  }, []);
+  const updateTrigger = (t: TripTrigger) => {
+    setTrigger(t);
+    AsyncStorage.setItem(TRIGGER_STORAGE_KEY, JSON.stringify(t)).catch(() => {});
+  };
+
+  // Saved commutes (task 3.4) and trip history (task 3.7)
+  const [savedCommutes, setSavedCommutes] = useState<Commute[]>([]);
+  const [pendingCommute, setPendingCommute] = useState<Commute | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  useEffect(() => {
+    commutes.list().then(setSavedCommutes);
+  }, []);
+
   // Recent Destinations
   const [recentDestinations, setRecentDestinations] = useState<DBStation[]>([]);
 
@@ -233,15 +278,18 @@ function MainApp() {
   }, []);
 
   // Fetch nearby stops periodically when idle (not running trip)
+  // Rounded to ~100 m so every GPS update doesn't restart the polling
+  const nearbyLat = currentLocation ? Math.round(currentLocation.coords.latitude * 1000) / 1000 : null;
+  const nearbyLon = currentLocation ? Math.round(currentLocation.coords.longitude * 1000) / 1000 : null;
   useEffect(() => {
-    if (tripState.isTripRunning || !currentLocation) return;
+    if (tripState.isTripRunning || nearbyLat === null || nearbyLon === null || !appActive || !isOnline) return;
 
     let active = true;
     const fetchStops = async () => {
       try {
         const stops = await dbApi.getNearbyStops(
-          currentLocation.coords.latitude,
-          currentLocation.coords.longitude,
+          nearbyLat,
+          nearbyLon,
           1000, // 1km
           10    // max 10 stops
         );
@@ -258,13 +306,14 @@ function MainApp() {
     };
 
     fetchStops();
-    const timer = setInterval(fetchStops, 30000); // 30s refresh
+    const timer = setInterval(fetchStops, 2 * 60 * 1000); // stops rarely change; matches the cache TTL
 
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [tripState.isTripRunning, currentLocation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tripState.isTripRunning, nearbyLat, nearbyLon, appActive, isOnline]);
 
   // Fetch departures for selected stop
   const fetchDepartures = async () => {
@@ -283,14 +332,14 @@ function MainApp() {
   };
 
   useEffect(() => {
-    if (!selectedDeparturesStop || tripState.isTripRunning) return;
+    if (!selectedDeparturesStop || tripState.isTripRunning || !appActive || !isOnline) return;
 
     fetchDepartures();
 
     // Auto-refresh every 60s
     const timer = setInterval(fetchDepartures, 60000);
     return () => clearInterval(timer);
-  }, [selectedDeparturesStop, tripState.isTripRunning]);
+  }, [selectedDeparturesStop, tripState.isTripRunning, appActive, isOnline]);
 
   const renderDepartureItem = (dep: DBDeparture, index: number) => {
     let iconName: React.ComponentProps<typeof Ionicons>['name'] = 'train-outline';
@@ -463,6 +512,8 @@ function MainApp() {
       setUpcomingArrivals([]);
       setSelectedArrival(null);
       setResolvedStopId(null);
+      setArrivalsLoadedFor(null);
+      const stationId = selectedStation.id;
 
       const isTransitName = (name: string) => {
         const n = name.toLowerCase();
@@ -492,16 +543,70 @@ function MainApp() {
           .then((arrivals) => {
             setUpcomingArrivals(arrivals);
             setLoadingArrivals(false);
+            setArrivalsLoadedFor(stationId);
           })
           .catch((err) => {
             console.warn('Failed to fetch VBB arrivals for selected stop:', err);
             setLoadingArrivals(false);
+            setArrivalsLoadedFor(stationId);
           });
       } else {
         setLoadingArrivals(false);
+        setArrivalsLoadedFor(stationId);
       }
     }
   }, [selectedStation]);
+
+  // One-tap commute (task 3.4): once arrivals are in, pick the next train on the
+  // saved line and go straight to the pre-trip checklist
+  useEffect(() => {
+    if (!pendingCommute || !selectedStation || selectedStation.id !== pendingCommute.station.id) return;
+    if (arrivalsLoadedFor !== selectedStation.id) return;
+    if (pendingCommute.lineName) {
+      const now = Date.now();
+      const next = upcomingArrivals.find(
+        (a) => lineMatches(a.line.name, pendingCommute.lineName) &&
+          new Date(a.when ?? a.plannedWhen).getTime() > now
+      );
+      if (next) setSelectedArrival(next);
+    }
+    setPendingCommute(null);
+    setShowReadiness(true);
+  }, [pendingCommute, selectedStation, arrivalsLoadedFor, upcomingArrivals]);
+
+  const startCommute = (c: Commute) => {
+    setWakeUpRadius(c.radiusMeters);
+    updateTrigger(c.trigger);
+    setPendingCommute(c);
+    setSelectedStation(c.station);
+  };
+
+  const saveCurrentAsCommute = async () => {
+    if (!selectedStation) return;
+    const lineName = selectedArrival?.line.name ?? (lineFilter || null);
+    const updated = await commutes.save({
+      name: selectedStation.name,
+      station: selectedStation,
+      lineName,
+      trigger,
+      radiusMeters: wakeUpRadius,
+    });
+    setSavedCommutes(updated);
+    Alert.alert(
+      'Commute saved',
+      `${selectedStation.name}${lineName ? ` · ${lineName}` : ''}\nWakes you ${describeTrigger(trigger, wakeUpRadius)}. Start it with one tap from the home screen.`
+    );
+  };
+
+  const confirmRemoveCommute = (c: Commute) =>
+    Alert.alert('Remove commute?', c.name, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: async () => setSavedCommutes(await commutes.remove(c.id)),
+      },
+    ]);
 
 
   const handleStartTrip = async () => {
@@ -522,6 +627,7 @@ function MainApp() {
         arrivalTime,
         selectedArrival?.tripId, // Pass tripId for stop-sequence lookups
         resolvedStopId,          // VBB stop id for live delay polling
+        trigger,
       );
 
       // Save to recents after a successful trip start
@@ -987,15 +1093,26 @@ function MainApp() {
             <Text style={styles.brandTitle}>Naptrip</Text>
             <Text style={styles.brandSubtitle}>Smart Commuter Alarms</Text>
           </View>
-          <TouchableOpacity
-            style={styles.settingsIcon}
-            accessibilityRole="button"
-            accessibilityLabel="Settings"
-            onPress={() => setShowSettings(true)}
-            activeOpacity={0.7}
-          >
-            <Ionicons name="options-outline" size={24} color={colors.glowCyan} />
-          </TouchableOpacity>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <TouchableOpacity
+              style={styles.settingsIcon}
+              accessibilityRole="button"
+              accessibilityLabel="Trip history"
+              onPress={() => setShowHistory(true)}
+              activeOpacity={0.7}
+            >
+              <Ionicons name="time-outline" size={24} color={colors.glowCyan} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.settingsIcon}
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+              onPress={() => setShowSettings(true)}
+              activeOpacity={0.7}
+            >
+              <Ionicons name="options-outline" size={24} color={colors.glowCyan} />
+            </TouchableOpacity>
+          </View>
         </View>
         {/* Floating Locate/GPS Button */}
         <View style={styles.floatingButtonContainer}>
@@ -1125,6 +1242,16 @@ function MainApp() {
               {/* Journey Progress Bar */}
               <JourneyProgressBar progressPercent={journeyProgressPercent} />
 
+              {/* Offline: quiet banner, no pop-ups during a trip (task 4.3) */}
+              {!isOnline && (
+                <View style={styles.offlineBanner} accessibilityRole="alert">
+                  <Ionicons name="cloud-offline-outline" size={16} color={colors.textSecondary} style={{ marginRight: 8 }} />
+                  <Text style={styles.offlineText}>
+                    Offline. The alarm still works by GPS{tripState.arrivalSource !== 'none' ? ' and the last known arrival time' : ''}.
+                  </Text>
+                </View>
+              )}
+
               {/* GPS lost banner (e.g. tunnels): tell the user what's covering for it */}
               {tripState.isGpsSignalWeak && (
                 <View style={styles.gpsLostBanner} accessibilityRole="alert">
@@ -1189,7 +1316,7 @@ function MainApp() {
                   },
                 ]}>
                   {tripState.arrivalSource === 'live'
-                    ? `Live${tripState.arrivalProvider ? ` from ${tripState.arrivalProvider}` : ''}: ${formatDelay(tripState.delaySeconds)}`
+                    ? `Live${tripState.arrivalProvider ? ` from ${tripState.arrivalProvider}` : ''}: ${formatDelay(tripState.delaySeconds)}${liveAgeSuffix(tripState.lastLiveUpdateAt)}`
                     : tripState.arrivalSource === 'schedule'
                       ? 'Timetable only (no live data)'
                       : 'GPS estimate (no train selected)'}
@@ -1311,34 +1438,22 @@ function MainApp() {
 
               <Text style={styles.selectedStationName}>{selectedStation.name}</Text>
 
-              {/* Wake-up distance: slider updates the circle on the map live (task 2.3) */}
-              <View style={styles.radiusBlock}>
-                <View style={styles.radiusRow}>
-                  <Ionicons name="expand" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
-                  <Text style={styles.radiusDetails}>Wake me {formatRadius(wakeUpRadius)} before</Text>
-                </View>
-                <Slider
-                  style={{ width: '100%', height: 40 }}
-                  minimumValue={RADIUS_MIN}
-                  maximumValue={RADIUS_MAX}
-                  step={100}
-                  value={wakeUpRadius}
-                  onValueChange={setWakeUpRadius}
-                  onSlidingComplete={saveWakeUpRadius}
-                  minimumTrackTintColor={colors.glowCyan}
-                  maximumTrackTintColor={colors.muted}
-                  thumbTintColor={colors.glowCyan}
-                  accessibilityLabel="Wake-up distance"
-                  accessibilityValue={{ text: formatRadius(wakeUpRadius) }}
-                />
-                <Text style={styles.radiusHint}>
-                  ≈ {Math.max(1, Math.round(
-                    wakeUpRadius /
-                    (selectedStation.category === 'transit' ? TYPICAL_SPEED_TRANSIT_MPS : TYPICAL_SPEED_ROAD_MPS) /
-                    60
-                  ))} min before you arrive, at typical {selectedStation.category === 'transit' ? 'train' : 'road'} speed
-                </Text>
-              </View>
+              {/* What wakes the user: distance / stops / minutes (task 3.1) */}
+              <TriggerPicker
+                trigger={trigger}
+                onChange={updateTrigger}
+                radiusMeters={wakeUpRadius}
+                radiusMin={RADIUS_MIN}
+                radiusMax={RADIUS_MAX}
+                onRadiusChange={setWakeUpRadius}
+                onRadiusCommit={saveWakeUpRadius}
+                stopsAvailable={!!selectedArrival}
+                radiusMinutesHint={Math.max(1, Math.round(
+                  wakeUpRadius /
+                  (selectedStation.category === 'transit' ? TYPICAL_SPEED_TRANSIT_MPS : TYPICAL_SPEED_ROAD_MPS) /
+                  60
+                ))}
+              />
 
               {/* Train List / Delayed Schedules for Station (Only shown for Transit Stops) */}
               {selectedStation.category === 'transit' && (
@@ -1390,6 +1505,18 @@ function MainApp() {
               )}
 
               <TouchableOpacity
+                style={styles.saveCommuteBtn}
+                onPress={saveCurrentAsCommute}
+                accessibilityRole="button"
+                accessibilityLabel="Save as commute"
+              >
+                <Ionicons name="bookmark-outline" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                <Text style={styles.saveCommuteText}>
+                  Save as commute{selectedArrival ? ` (${selectedArrival.line.name})` : ''}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
                 style={styles.startBtn}
                 onPress={() => setShowReadiness(true)}
                 activeOpacity={0.8}
@@ -1428,12 +1555,52 @@ function MainApp() {
 
               {idleTab === 'search' ? (
                 <>
+                  {!isOnline && (
+                    <View style={[styles.offlineBanner, { marginTop: 10, marginBottom: 0 }]} accessibilityRole="alert">
+                      <Ionicons name="cloud-offline-outline" size={16} color={colors.textSecondary} style={{ marginRight: 8 }} />
+                      <Text style={styles.offlineText}>
+                        No connection. Saved commutes, favourites and recent stops still work.
+                      </Text>
+                    </View>
+                  )}
                   <View style={{ marginVertical: 10, zIndex: 100 }}>
                     <StationSearch
                       onSelectStation={setSelectedStation}
                       userCoords={currentLocation ? currentLocation.coords : null}
                     />
                   </View>
+
+                  {/* Saved commutes: one tap starts the trip (task 3.4) */}
+                  {savedCommutes.length > 0 && (
+                    <View style={styles.recentsSection}>
+                      <View style={styles.recentsHeaderRow}>
+                        <Ionicons name="bookmark" size={13} color={colors.glowCyan} style={{ marginRight: 5 }} />
+                        <Text style={styles.recentsLabel}>MY COMMUTES</Text>
+                      </View>
+                      {savedCommutes.map((c) => (
+                        <TouchableOpacity
+                          key={c.id}
+                          style={styles.favouriteRow}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Start commute to ${c.name}${c.lineName ? ` on ${c.lineName}` : ''}`}
+                          accessibilityHint="Long press to remove"
+                          onPress={() => startCommute(c)}
+                          onLongPress={() => confirmRemoveCommute(c)}
+                          activeOpacity={0.75}
+                        >
+                          <View style={styles.favouriteIconWrap}>
+                            <Ionicons name="play" size={15} color={colors.glowCyan} />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.favouriteRowText} numberOfLines={1}>{c.name}</Text>
+                            <Text style={styles.commuteSub} numberOfLines={1}>
+                              {[c.lineName, `wake ${describeTrigger(c.trigger, c.radiusMeters)}`].filter(Boolean).join(' · ')}
+                            </Text>
+                          </View>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  )}
 
                   {/* Favourites Section */}
                   {favourites.length > 0 && (
@@ -1611,6 +1778,7 @@ function MainApp() {
       <AlarmOverlay
         visible={tripState.isAlarmTriggered}
         destinationName={tripState.destination?.name || ''}
+        missedStop={tripState.alarmKind === 'missed'}
         onDismiss={() => AlarmEngine.dismissAlarm()}
         onSnooze={(minutes) => AlarmEngine.snoozeAlarm(minutes)}
       />
@@ -1633,6 +1801,8 @@ function MainApp() {
           handleStartTrip();
         }}
       />
+
+      <HistoryModal visible={showHistory} onClose={() => setShowHistory(false)} />
 
       {/* Global Configuration settings */}
       <SettingsModal
@@ -1884,6 +2054,22 @@ function getStyles(
       color: colors.textSecondary,
       fontSize: 14,
       fontWeight: '600',
+    },
+    offlineBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      marginBottom: 14,
+    },
+    offlineText: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      fontWeight: '600',
+      flex: 1,
     },
     gpsLostBanner: {
       flexDirection: 'row',
@@ -2167,6 +2353,23 @@ function getStyles(
       fontSize: 13,
       fontWeight: '600',
       marginTop: 2,
+    },
+    saveCommuteBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: 10,
+      marginTop: 4,
+    },
+    saveCommuteText: {
+      color: colors.glowCyan,
+      fontSize: 14,
+      fontWeight: '600',
+    },
+    commuteSub: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      marginTop: 1,
     },
     startBtn: {
       flexDirection: 'row',

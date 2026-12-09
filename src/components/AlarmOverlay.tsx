@@ -17,6 +17,8 @@ import { useTheme } from '../theme/ThemeContext';
 interface AlarmOverlayProps {
   visible: boolean;
   destinationName: string;
+  /** The alarm is the "you may have passed your stop" warning (task 3.2) */
+  missedStop?: boolean;
   onDismiss: () => void;
   onSnooze: (minutes: number) => void;
 }
@@ -96,6 +98,7 @@ const SlideToDismiss: React.FC<{ label: string; onComplete: () => void; colors: 
 export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
   visible,
   destinationName,
+  missedStop = false,
   onDismiss,
   onSnooze,
 }) => {
@@ -181,8 +184,10 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
             </View>
           </Animated.View>
 
-          <Text style={styles.title} accessibilityRole="header">Wake up!</Text>
-          <Text style={styles.subtitle}>Your stop is coming up</Text>
+          <Text style={styles.title} accessibilityRole="header">{missedStop ? 'Check your stop!' : 'Wake up!'}</Text>
+          <Text style={styles.subtitle}>
+            {missedStop ? 'You may have passed it. Get off at the next stop.' : 'Your stop is coming up'}
+          </Text>
 
           {/* Destination: the most important line on the screen */}
           <View style={styles.stationCard}>

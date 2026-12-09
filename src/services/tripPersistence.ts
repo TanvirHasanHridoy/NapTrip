@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { DBStation } from './dbApi';
+import type { TripTrigger } from './alarmEngine';
 
 const STORAGE_KEY = 'naptrip_active_trip';
 const SCHEMA_VERSION = 1;
@@ -30,6 +31,12 @@ export interface PersistedTrip {
   isSnoozed: boolean;
   /** Epoch ms at which a snoozed alarm should ring again */
   snoozeUntil: number | null;
+  /** Phase 3 fields (optional so older saves still load) */
+  trigger?: TripTrigger;
+  preAlarmFired?: boolean;
+  alarmKind?: 'arrival' | 'missed' | null;
+  alarmFiredAt?: number | null;
+  snoozeCount?: number;
 }
 
 export const tripPersistence = {

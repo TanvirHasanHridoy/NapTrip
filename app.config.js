@@ -80,9 +80,6 @@ export default ({ config }) => ({
     "expo-font",
     "./plugins/withAlarmActivity",
   ],
-  extra: {
-    eas: {
-      projectId: "e9989ce4-83b8-44c0-8d77-57e89914d731",
-    },
-  },
+  // EAS project id lives in app.json (written by `eas init`), so it isn't hard-coded here
+  extra: config.extra,
 });

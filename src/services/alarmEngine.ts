@@ -11,7 +11,9 @@ import {
   ALARM_NOTIFICATION_ID,
   ARRIVAL_BACKUP_TRIGGER_ID,
   SNOOZE_TRIGGER_ID,
+  PRE_ALARM_NOTIFICATION_ID,
 } from './alarmNotification';
+import { tripHistory, TripOutcome } from './tripHistory';
 import { alarmVolume } from './alarmVolume';
 
 /** Must match the task names defined in backgroundTasks.ts */
@@ -75,6 +77,35 @@ export type DistanceMethod = 'stops' | 'schedule' | 'haversine' | null;
 /** Auto-detected or inferred transport mode for the trip */
 export type TransportMode = 'transit' | 'car' | null;
 
+/** What wakes the user (task 3.1) */
+export type TriggerMode = 'distance' | 'stops' | 'minutes';
+export interface TripTrigger {
+  mode: TriggerMode;
+  /** Stops before (stops mode) or minutes before (minutes mode); unused for distance */
+  value: number;
+  /** Gentle buzz one step earlier than the main alarm */
+  preAlarm: boolean;
+}
+export const DEFAULT_TRIGGER: TripTrigger = { mode: 'distance', value: 0, preAlarm: false };
+/** In stops/minutes mode, GPS still rings within this distance as a safety net */
+export const SAFETY_RADIUS_METERS = 400;
+/** Missed-stop check: how far past the closest point counts as "moving away" */
+const MISSED_STOP_MIN_RETREAT_M = 300;
+/** Above this speed (m/s, ~15 km/h) the user is in a vehicle, not walking off the platform */
+const VEHICLE_SPEED_MPS = 4;
+/** Stop counts older than this are not trusted (stops mode falls back to time) */
+const STOPS_STALE_MS = 3 * 60 * 1000;
+const MINUTES_PER_STOP_ESTIMATE = 2;
+/** Minimum gap between progress-notification updates */
+const PROGRESS_UPDATE_MS = 20 * 1000;
+
+/** Human-readable trigger, e.g. "2 stops before" */
+export function describeTrigger(trigger: TripTrigger, radiusMeters: number): string {
+  if (trigger.mode === 'stops') return `${trigger.value} stop${trigger.value === 1 ? '' : 's'} before`;
+  if (trigger.mode === 'minutes') return `${trigger.value} min before`;
+  return radiusMeters >= 1000 ? `${(radiusMeters / 1000).toFixed(1)} km before` : `${Math.round(radiusMeters)} m before`;
+}
+
 export interface TripState {
   destination: DBStation | null;
   wakeUpRadiusMeters: number;
@@ -116,6 +147,16 @@ export interface TripState {
   transitStops: Array<{ latitude: number; longitude: number; name: string; stationId: string }> | null;
   activeSleepSoundId: string | null;
   isSleepSoundLoading: boolean;
+  /** What wakes the user */
+  trigger: TripTrigger;
+  /** True once the gentle pre-alarm has buzzed */
+  preAlarmFired: boolean;
+  /** Why the alarm is ringing: approaching the stop, or a probably-missed stop */
+  alarmKind: 'arrival' | 'missed' | null;
+  /** Estimated minutes to the destination (live arrival, else GPS speed) */
+  minutesToDestination: number | null;
+  /** When live train data last arrived (epoch ms); shows "N min ago" when offline */
+  lastLiveUpdateAt: number | null;
 }
 
 export type TripStateListener = (state: TripState) => void;
@@ -148,6 +189,11 @@ class AlarmEngineSingleton {
     transitStops: null,
     activeSleepSoundId: null,
     isSleepSoundLoading: false,
+    trigger: DEFAULT_TRIGGER,
+    preAlarmFired: false,
+    alarmKind: null,
+    minutesToDestination: null,
+    lastLiveUpdateAt: null,
   };
 
   private listeners: Set<TripStateListener> = new Set();
@@ -175,6 +221,19 @@ class AlarmEngineSingleton {
   private lastDelayPollAt = 0;
   /** Arrival time the OS backup alarm is currently scheduled for */
   private scheduledBackupFor: number | null = null;
+  /** Latest straight-line GPS distance (m) to the destination */
+  private lastRawDistance: number | null = null;
+  /** Closest straight-line distance reached so far (missed-stop detection) */
+  private minRawDistance: number | null = null;
+  /** First GPS distance of this trip: missed-stop needs real progress towards the stop */
+  private firstRawDistance: number | null = null;
+  private missedStopFired = false;
+  /** History bookkeeping */
+  private alarmFiredAt: number | null = null;
+  private snoozeCount = 0;
+  private lastProgressUpdateAt = 0;
+  /** When the stop count was last refreshed from live data */
+  private lastStopsUpdateAt: number | null = null;
 
   constructor() {
     // Configure foreground notifications handling
@@ -237,6 +296,11 @@ class AlarmEngineSingleton {
       isAlarmTriggered: this.state.isAlarmTriggered,
       isSnoozed: this.state.isSnoozed,
       snoozeUntil: this.snoozeUntil,
+      trigger: this.state.trigger,
+      preAlarmFired: this.state.preAlarmFired,
+      alarmKind: this.state.alarmKind,
+      alarmFiredAt: this.alarmFiredAt,
+      snoozeCount: this.snoozeCount,
     });
   }
 
@@ -295,7 +359,18 @@ class AlarmEngineSingleton {
       transitStops: null,
       activeSleepSoundId: null,
       isSleepSoundLoading: false,
+      trigger: saved.trigger ?? DEFAULT_TRIGGER,
+      preAlarmFired: saved.preAlarmFired ?? false,
+      alarmKind: null,
+      minutesToDestination: null,
+      lastLiveUpdateAt: null,
     };
+    this.alarmFiredAt = saved.alarmFiredAt ?? null;
+    this.snoozeCount = saved.snoozeCount ?? 0;
+    this.lastRawDistance = null;
+    this.minRawDistance = null;
+    this.firstRawDistance = null;
+    this.missedStopFired = saved.alarmKind === 'missed';
     this.notify();
 
     this.startDelayMonitoring();
@@ -306,10 +381,11 @@ class AlarmEngineSingleton {
       alarmNotification.scheduleAt(SNOOZE_TRIGGER_ID, saved.snoozeUntil, saved.destination.name, 'Snooze ended');
     }
     this.scheduleArrivalBackup();
+    this.loadRouteGeometry();
 
     if (saved.isAlarmTriggered) {
       // The alarm was ringing and never dismissed when the process died: ring again.
-      await this.triggerAlarm('Alarm restored after app restart');
+      await this.triggerAlarm('Alarm restored after app restart', saved.alarmKind ?? 'arrival');
     } else if (saved.isSnoozed) {
       const remaining = (saved.snoozeUntil ?? 0) - Date.now();
       if (remaining <= 0) {
@@ -413,6 +489,64 @@ class AlarmEngineSingleton {
     }
   }
 
+  /**
+   * Loads the line drawn on the map (task 3.6): the real track of the selected
+   * train when there is one, a road route for car trips. Transit trips without a
+   * selected train get no route, and the map shows a straight dashed line instead.
+   */
+  private async loadRouteGeometry() {
+    const dest = this.state.destination;
+    if (!dest) return;
+    const tripId = this.state.activeTripId;
+    try {
+      let points: Array<{ latitude: number; longitude: number }> = [];
+      let stopsOnRoute: NonNullable<TripState['transitStops']> | null = null;
+
+      if (this.state.transportMode === 'transit' && tripId) {
+        const stopId = await this.resolveTransitStopId();
+        points = await dbApi.getTripPolyline(tripId, { stopId, ...dest.location });
+
+        // Intermediate stop markers, up to and including the destination
+        const stops = await dbApi.getTripStops(tripId);
+        const wanted = stopId ? dbApi.sanitizeStationId(stopId) : null;
+        let destIndex = -1; // last match (circle lines can list a stop twice)
+        if (wanted) {
+          for (let i = stops.length - 1; i >= 0 && destIndex === -1; i--) {
+            if (dbApi.sanitizeStationId(stops[i].stationId) === wanted) destIndex = i;
+          }
+        }
+        if (destIndex === -1) destIndex = stops.length - 1;
+        stopsOnRoute = stops
+          .slice(0, destIndex + 1)
+          .filter((s) => s.location)
+          .map((s) => ({
+            latitude: s.location!.latitude,
+            longitude: s.location!.longitude,
+            name: s.name,
+            stationId: s.stationId,
+          }));
+      } else if (this.state.transportMode === 'car') {
+        const here = await Location.getLastKnownPositionAsync() || await Location.getCurrentPositionAsync();
+        if (here) {
+          points = await dbApi.getCarRoute(
+            here.coords.latitude,
+            here.coords.longitude,
+            dest.location.latitude,
+            dest.location.longitude,
+          );
+        }
+      }
+
+      // Ignore the result if the trip changed while we were loading
+      if (this.state.destination !== dest || !this.state.isTripRunning) return;
+      this.state.routePoints = points.length > 1 ? points : null;
+      if (stopsOnRoute && stopsOnRoute.length > 0) this.state.transitStops = stopsOnRoute;
+      this.notify();
+    } catch (e) {
+      console.warn('[AlarmEngine] Failed to fetch route geometry:', e);
+    }
+  }
+
   /** OS geofence around the destination: a second trigger independent of the JS location stream (task 1.4). */
   private async startGeofence() {
     const dest = this.state.destination;
@@ -446,7 +580,11 @@ class AlarmEngineSingleton {
   /** Called by the geofence task when the device enters the destination radius. */
   async onGeofenceEnter() {
     if (!this.state.isTripRunning || this.state.isAlarmTriggered || this.state.isSnoozed) return;
-    await this.triggerAlarm('Entered Target Wakeup Radius (geofence)');
+    await this.triggerAlarm(
+      this.state.trigger.mode === 'distance'
+        ? 'Entered Target Wakeup Radius (geofence)'
+        : 'Very close to your stop (geofence)'
+    );
   }
 
   /** Called when the user taps a notification action (foreground or background). */
@@ -467,7 +605,11 @@ class AlarmEngineSingleton {
     if (!this.state.isTripRunning || !this.state.activeTripId || !arrival || !this.state.destination) return;
     // While ringing or snoozed the live alarm / snooze alarm is in charge
     if (this.state.isAlarmTriggered || this.state.isSnoozed) return;
-    const fireAt = arrival - ARRIVAL_BACKUP_LEAD_MS;
+    // In minutes mode the OS backup rings at the chosen lead time
+    const lead = this.state.trigger.mode === 'minutes'
+      ? this.state.trigger.value * 60 * 1000
+      : ARRIVAL_BACKUP_LEAD_MS;
+    const fireAt = arrival - lead;
     if (fireAt <= Date.now() || this.scheduledBackupFor === fireAt) return;
     this.scheduledBackupFor = fireAt;
     alarmNotification.scheduleAt(
@@ -522,10 +664,16 @@ class AlarmEngineSingleton {
     plannedArrival: string,
     tripId?: string,
     transitStopId?: string | null,
+    trigger: TripTrigger = DEFAULT_TRIGGER,
   ) {
     if (this.state.isTripRunning) {
       await this.stopTrip();
     }
+    // Waking by stops needs a selected train; otherwise fall back to distance
+    const effectiveTrigger: TripTrigger =
+      trigger.mode === 'stops' && !tripId ? { ...trigger, mode: 'distance' } : trigger;
+    // In stops/minutes mode the radius is only the close-range GPS safety net
+    const effectiveRadius = effectiveTrigger.mode === 'distance' ? radiusMeters : SAFETY_RADIUS_METERS;
 
     // Request permissions safely
     let foreStatus = 'denied';
@@ -564,7 +712,7 @@ class AlarmEngineSingleton {
 
     this.state = {
       destination,
-      wakeUpRadiusMeters: radiusMeters,
+      wakeUpRadiusMeters: effectiveRadius,
       lineName,
       plannedArrivalTime: plannedArrival,
       actualArrivalTime: plannedArrival,
@@ -590,7 +738,20 @@ class AlarmEngineSingleton {
       transitStops: null,
       activeSleepSoundId: null,
       isSleepSoundLoading: false,
+      trigger: effectiveTrigger,
+      preAlarmFired: false,
+      alarmKind: null,
+      minutesToDestination: null,
+      lastLiveUpdateAt: null,
     };
+    this.lastRawDistance = null;
+    this.minRawDistance = null;
+    this.firstRawDistance = null;
+    this.missedStopFired = false;
+    this.alarmFiredAt = null;
+    this.snoozeCount = 0;
+    this.lastProgressUpdateAt = 0;
+    this.lastStopsUpdateAt = null;
     this.hydrated = true; // An explicitly started trip always beats stored state
     this.startedAt = Date.now();
     this.snoozeUntil = null;
@@ -601,47 +762,8 @@ class AlarmEngineSingleton {
     await alarmNotification.cancelAll(); // leftovers from a previous trip
     this.scheduleArrivalBackup();
 
-    // Fetch routing coordinates asynchronously to prevent blocking the UI
-    (async () => {
-      try {
-        // Fetch OSRM road coordinates for both transit and car modes to draw actual road polyline
-        const currentLoc = await Location.getLastKnownPositionAsync() || await Location.getCurrentPositionAsync();
-        if (currentLoc) {
-          const points = await dbApi.getCarRoute(
-            currentLoc.coords.latitude,
-            currentLoc.coords.longitude,
-            destination.location.latitude,
-            destination.location.longitude
-          );
-          if (points.length > 0) {
-            this.state.routePoints = points;
-            this.notify();
-          }
-        }
-
-        // For transit mode, also fetch station stop sequence in parallel for intermediate circles
-        if (transportMode === 'transit' && (tripId || this.state.activeTripId)) {
-          const tId = tripId || this.state.activeTripId || '';
-          const stops = await dbApi.getTripStops(tId);
-          if (stops.length > 0) {
-            const pts = stops
-              .filter(s => s.location)
-              .map(s => ({
-                latitude: s.location!.latitude,
-                longitude: s.location!.longitude,
-                name: s.name,
-                stationId: s.stationId,
-              }));
-            if (pts.length > 0) {
-              this.state.transitStops = pts;
-              this.notify();
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('[AlarmEngine] Failed to fetch initial route geometry:', e);
-      }
-    })();
+    // Fetch route geometry asynchronously to prevent blocking the UI
+    this.loadRouteGeometry();
 
     // Start background location updates (Task registered in backgroundTasks.ts).
     // Start in the mid tier; the first location fix moves it to the right tier.
@@ -676,7 +798,21 @@ class AlarmEngineSingleton {
   /**
    * Stops the current active trip and clean up sensors/timers
    */
-  async stopTrip() {
+  async stopTrip(outcome: TripOutcome = 'ended') {
+    // Log the finished trip (task 3.7) before its state is cleared
+    if (this.state.isTripRunning && this.state.destination && this.startedAt) {
+      tripHistory.record({
+        destinationName: this.state.destination.name,
+        category: this.state.destination.category,
+        startedAt: this.startedAt,
+        endedAt: Date.now(),
+        outcome,
+        triggerLabel: describeTrigger(this.state.trigger, this.state.wakeUpRadiusMeters),
+        alarmFiredAt: this.alarmFiredAt,
+        snoozeCount: this.snoozeCount,
+        missedStop: this.missedStopFired,
+      });
+    }
     this.state.isTripRunning = false;
     this.state.isAlarmTriggered = false;
     this.state.isSnoozed = false;
@@ -778,19 +914,145 @@ class AlarmEngineSingleton {
       this.state.currentSpeedMps = speedMps;
     }
 
+    this.lastRawDistance = rawDistance;
+    this.state.minutesToDestination = this.computeMinutesLeft();
     this.notify();
 
-    // Geofence Trigger Condition: use raw Haversine distance for the physical radius check
-    // (the corrected distance is for display only — the geofence circle on the map is still Haversine-based)
-    if (rawDistance <= this.state.wakeUpRadiusMeters && !this.state.isSnoozed) {
-      this.triggerAlarm('Entered Target Wakeup Radius');
+    // Decide whether to ring (uses the raw Haversine distance for the physical radius;
+    // the corrected distance is for display only)
+    this.evaluateTriggers();
+    this.updateProgressNotification();
+  }
+
+  /**
+   * Minutes to the destination: from the selected train's (live) arrival time when
+   * there is one, else from GPS distance and current speed. Null when unknown.
+   */
+  private computeMinutesLeft(): number | null {
+    if (this.state.arrivalSource !== 'none' && this.state.actualArrivalTime) {
+      return Math.max(0, (new Date(this.state.actualArrivalTime).getTime() - Date.now()) / 60000);
     }
+    const speed = this.state.currentSpeedMps;
+    const dist = this.state.distanceToDestinationMeters;
+    if (speed !== null && speed >= 2 && dist !== null) return dist / speed / 60;
+    return null;
+  }
+
+  /**
+   * Checks every wake-up condition (tasks 3.1, 3.2): the chosen trigger, the GPS
+   * safety net, missed-stop detection, and the gentle pre-alarm.
+   */
+  private evaluateTriggers() {
+    if (!this.state.isTripRunning || this.state.isAlarmTriggered) return;
+    const raw = this.lastRawDistance;
+    const { trigger, wakeUpRadiusMeters: radius } = this.state;
+    const stops = this.state.stopsToDestination;
+    const minutes = this.state.minutesToDestination;
+
+    // 1. Missed stop: got close, now moving away at vehicle speed
+    if (raw !== null) {
+      if (this.firstRawDistance === null) this.firstRawDistance = raw;
+      if (this.minRawDistance === null || raw < this.minRawDistance) this.minRawDistance = raw;
+      const closest = this.minRawDistance;
+      // Must have actually approached (or already been woken), so starting next to
+      // the stop and heading off the other way is not a "missed stop"
+      const approached = this.firstRawDistance - closest >= 1000 || this.alarmFiredAt !== null;
+      const wasClose = approached && closest <= Math.max(1000, radius * 1.5);
+      const retreat = raw - closest;
+      const speed = this.state.currentSpeedMps;
+      const inVehicle = speed !== null ? speed >= VEHICLE_SPEED_MPS : retreat >= 2 * MISSED_STOP_MIN_RETREAT_M;
+      if (
+        !this.missedStopFired &&
+        wasClose &&
+        retreat >= Math.max(MISSED_STOP_MIN_RETREAT_M, closest * 0.2) &&
+        inVehicle
+      ) {
+        this.missedStopFired = true;
+        this.triggerAlarm('You may have passed your stop', 'missed');
+        return;
+      }
+    }
+
+    if (this.state.isSnoozed) return; // the snooze timer decides when to ring again
+
+    // 2. Main trigger
+    let reason: string | null = null;
+    if (trigger.mode === 'distance') {
+      if (raw !== null && raw <= radius) reason = 'Entered Target Wakeup Radius';
+    } else if (trigger.mode === 'stops') {
+      if (stops !== null && stops <= trigger.value) reason = `${stops} stop${stops === 1 ? '' : 's'} to go`;
+      // Stop count gone stale (offline, API down): estimate from the arrival time instead,
+      // at roughly 2 minutes per stop, so a frozen count can't delay the alarm
+      const stopsStale = this.lastStopsUpdateAt === null || Date.now() - this.lastStopsUpdateAt > STOPS_STALE_MS;
+      if (!reason && stopsStale && this.state.arrivalSource !== 'none' && minutes !== null &&
+          minutes <= trigger.value * MINUTES_PER_STOP_ESTIMATE) {
+        reason = `About ${Math.max(1, Math.round(minutes))} min to go`;
+      }
+    } else if (minutes !== null && minutes <= trigger.value) {
+      reason = `About ${Math.max(1, Math.round(minutes))} min to go`;
+    }
+    // GPS safety net for stops/minutes mode (wakeUpRadiusMeters is the safety radius there)
+    if (!reason && trigger.mode !== 'distance' && raw !== null && raw <= radius) {
+      reason = 'Very close to your stop';
+    }
+    if (reason) {
+      this.triggerAlarm(reason);
+      return;
+    }
+
+    // 3. Gentle pre-alarm one step earlier
+    if (trigger.preAlarm && !this.state.preAlarmFired) {
+      let text: string | null = null;
+      if (trigger.mode === 'distance' && raw !== null && raw <= radius * 2) {
+        text = 'Your stop is coming up soon.';
+      } else if (trigger.mode === 'stops' && stops !== null && stops <= trigger.value + 1) {
+        text = `${stops} stops to go. The alarm rings at ${trigger.value}.`;
+      } else if (trigger.mode === 'minutes' && minutes !== null && minutes <= trigger.value + 5) {
+        text = `About ${Math.max(1, Math.round(minutes))} min to go.`;
+      }
+      if (text) this.firePreAlarm(text);
+    }
+  }
+
+  private firePreAlarm(text: string) {
+    this.state.preAlarmFired = true;
+    this.notify();
+    this.persist();
+    Vibration.vibrate([0, 400, 250, 400]);
+    alarmNotification.showPreAlarm(this.state.destination?.name ?? '', text);
+  }
+
+  /** Short headline for notifications, e.g. "3 stops" / "~12 min" / "4.2 km". */
+  private headlineText(): string {
+    const stops = this.state.stopsToDestination;
+    if (stops !== null) return stops === 0 ? 'Arriving' : `${stops} stop${stops === 1 ? '' : 's'}`;
+    const minutes = this.state.minutesToDestination;
+    if (minutes !== null) return `~${Math.max(1, Math.round(minutes))} min`;
+    const d = this.state.distanceToDestinationMeters;
+    if (d !== null) return d >= 1000 ? `${(d / 1000).toFixed(1)} km` : `${Math.round(d)} m`;
+    return 'On the way';
+  }
+
+  /** Quiet ongoing notification with live progress (task 3.3), throttled. */
+  private updateProgressNotification(force = false) {
+    if (!this.state.isTripRunning || this.state.isAlarmTriggered || !this.state.destination) return;
+    const now = Date.now();
+    if (!force && now - this.lastProgressUpdateAt < PROGRESS_UPDATE_MS) return;
+    this.lastProgressUpdateAt = now;
+    const parts: string[] = [];
+    if (this.state.arrivalSource !== 'none' && this.state.actualArrivalTime) {
+      const t = new Date(this.state.actualArrivalTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      parts.push(`Arrives ${t}${this.state.arrivalSource === 'live' ? ' (live)' : ''}`);
+    }
+    parts.push(`Wakes you ${describeTrigger(this.state.trigger, this.state.wakeUpRadiusMeters)}`);
+    if (this.state.isSnoozed) parts.push('Snoozed');
+    alarmNotification.showProgress(`${this.headlineText()} to ${this.state.destination.name}`, parts.join(' · '));
   }
 
   /**
    * Triggers the physical high-priority alarm override
    */
-  async triggerAlarm(reason: string) {
+  async triggerAlarm(reason: string, kind: 'arrival' | 'missed' = 'arrival') {
     if (this.state.isAlarmTriggered) return;
 
     console.log(`[ALARM ENGINE] 🚨 triggerAlarm() TRIGGERED! Reason: "${reason}"`);
@@ -800,7 +1062,9 @@ class AlarmEngineSingleton {
 
     this.state.isAlarmTriggered = true;
     this.state.isSnoozed = false;
+    this.state.alarmKind = kind;
     this.snoozeUntil = null;
+    if (this.alarmFiredAt === null) this.alarmFiredAt = Date.now();
     this.notify();
     await this.persist(); // if the process dies now, the alarm rings again on restore
 
@@ -809,6 +1073,7 @@ class AlarmEngineSingleton {
     await Promise.all([
       alarmNotification.cancel(SNOOZE_TRIGGER_ID),
       alarmNotification.cancel(ARRIVAL_BACKUP_TRIGGER_ID),
+      alarmNotification.cancel(PRE_ALARM_NOTIFICATION_ID),
     ]);
     this.scheduledBackupFor = null;
     await alarmNotification.showAlarm(this.state.destination?.name || '', reason);
@@ -904,6 +1169,8 @@ class AlarmEngineSingleton {
     const durationMs = minutes && minutes > 0 ? minutes * 60 * 1000 : SNOOZE_DURATION_MS;
     this.state.isAlarmTriggered = false;
     this.state.isSnoozed = true;
+    this.state.alarmKind = null;
+    this.snoozeCount += 1;
     this.snoozeUntil = Date.now() + durationMs;
     this.notify();
     await this.persist();
@@ -936,7 +1203,7 @@ class AlarmEngineSingleton {
    * Dismisses alarm, completes trip
    */
   async dismissAlarm() {
-    await this.stopTrip();
+    await this.stopTrip('woken');
   }
 
   /**
@@ -954,7 +1221,9 @@ class AlarmEngineSingleton {
   private pollDelaysIfDue() {
     const arrival = this.state.actualArrivalTime ? new Date(this.state.actualArrivalTime).getTime() : null;
     const inFinalStretch = arrival !== null && arrival - Date.now() <= DELAY_POLL_NEAR_WINDOW_MS;
-    const interval = inFinalStretch ? DELAY_POLL_NEAR_MS : DELAY_POLL_FAR_MS;
+    // Stop counts change every couple of minutes, so stops mode always polls fast
+    const fast = inFinalStretch || this.state.trigger.mode === 'stops';
+    const interval = fast ? DELAY_POLL_NEAR_MS : DELAY_POLL_FAR_MS;
     if (Date.now() - this.lastDelayPollAt < interval - 1000) return;
     this.lastDelayPollAt = Date.now();
     this.checkDBDelays().catch((e) => console.warn('[AlarmEngine] Delay check failed:', e));
@@ -985,6 +1254,19 @@ class AlarmEngineSingleton {
 
   private async checkDBDelays() {
     if (!this.state.isTripRunning || !this.state.destination) return;
+    try {
+      await this.refreshLiveArrival();
+    } catch (e) {
+      console.warn('[AlarmEngine] Live arrival refresh failed:', e);
+    } finally {
+      // Runs from the last known arrival time even when offline (task 4.3)
+      this.runTimeBasedChecks();
+    }
+  }
+
+  /** Fetches the selected train's live arrival and stop count. No-op without a train or network. */
+  private async refreshLiveArrival() {
+    if (!this.state.isTripRunning || !this.state.destination) return;
 
     // Skip delay monitoring and backup alarms if no specific train is selected (rely on GPS geofence)
     if (!this.state.lineName && !this.state.activeTripId) return;
@@ -1011,6 +1293,7 @@ class AlarmEngineSingleton {
       const delay = matchingArrival.delay ?? 0;
       this.state.delaySeconds = delay;
       this.state.arrivalSource = hasLiveData ? 'live' : 'schedule';
+      if (hasLiveData) this.state.lastLiveUpdateAt = Date.now();
       this.state.arrivalProvider = dbApi.getLastTransitProviderName();
 
       const plannedTime = new Date(matchingArrival.plannedWhen);
@@ -1030,6 +1313,7 @@ class AlarmEngineSingleton {
         if (stops !== null) {
           this.state.stopsToDestination = stops;
           this.state.distanceMethod = 'stops';
+          this.lastStopsUpdateAt = Date.now();
         } else if (this.state.distanceMethod !== 'haversine') {
           // Fall back to schedule-based time remaining as secondary signal
           const timeRemainingMs = actualTime.getTime() - Date.now();
@@ -1048,23 +1332,34 @@ class AlarmEngineSingleton {
 
       this.notify();
       this.persist(); // keep the latest real-time arrival for restore
+    }
+  }
 
-      // HYBRID FALLBACK CHECK
-      // If we are within 3 minutes of scheduled real-time arrival, and GPS hasn't triggered yet, wake them up!
-      // ONLY trigger this backup if we are within 10 km of the station (so we don't trigger when 100 km away!)
-      // ALSO trigger if we are in a tunnel (GPS signal weak) and reach estimated arrival time, regardless of distance.
-      const timeRemainingMs = actualTime.getTime() - Date.now();
-      const isCloseEnough = 
-        (this.state.distanceToDestinationMeters !== null && this.state.distanceToDestinationMeters <= 10000) ||
-        this.state.isGpsSignalWeak;
+  /**
+   * Time-based checks from the last known arrival time (live or timetable). Runs after
+   * every delay poll, including when the poll failed or the phone is offline.
+   */
+  private runTimeBasedChecks() {
+    if (!this.state.isTripRunning || this.state.isAlarmTriggered) return;
+    this.state.minutesToDestination = this.computeMinutesLeft();
+    this.notify();
+    this.evaluateTriggers(); // stops/minutes triggers depend on this data
+    this.updateProgressNotification(true);
 
-      if (timeRemainingMs <= 3 * 60 * 1000 && isCloseEnough && !this.state.isAlarmTriggered && !this.state.isSnoozed) {
-        this.triggerAlarm(
-          this.state.isGpsSignalWeak 
-            ? 'Backup GPS Offline Tunnel Timer Expired' 
-            : 'Backup Hybrid Arrival Timer Expired'
-        );
-      }
+    if (this.state.arrivalSource === 'none' || !this.state.actualArrivalTime) return;
+    // HYBRID FALLBACK: within 3 minutes of the (live) arrival and GPS hasn't triggered.
+    // Only within 10 km of the stop (so it can't ring 100 km away), or when GPS is
+    // lost (tunnel), regardless of distance.
+    const timeRemainingMs = new Date(this.state.actualArrivalTime).getTime() - Date.now();
+    const isCloseEnough =
+      (this.state.distanceToDestinationMeters !== null && this.state.distanceToDestinationMeters <= 10000) ||
+      this.state.isGpsSignalWeak;
+    if (timeRemainingMs <= 3 * 60 * 1000 && isCloseEnough && !this.state.isSnoozed) {
+      this.triggerAlarm(
+        this.state.isGpsSignalWeak
+          ? 'Backup GPS Offline Tunnel Timer Expired'
+          : 'Backup Hybrid Arrival Timer Expired'
+      );
     }
   }
 

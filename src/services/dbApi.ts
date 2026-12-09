@@ -64,100 +64,114 @@ export interface DBDeparture {
   platform: string | null;    // Platform / Track
 }
 
-/**
- * Transit providers, tried in order. Both are hafas-rest-api v6 instances with the
- * same response format and the same 9-digit stop ids in Berlin (e.g. 900100003),
- * so BVG is a drop-in fallback when VBB's upstream is down.
+import { getJson } from './net/http';
+import { cached, roundCoord } from './net/cache';
+import { ProviderPool, Provider } from './net/providerPool';
+
+/*
+ * Provider layer (task 4.1). Each kind of data has an ordered list of providers
+ * behind a ProviderPool (rate limit, circuit breaker, fallback, retries; task 4.2).
+ * Adding a fallback = adding an entry here, as long as it speaks the same API.
  */
-interface TransitProvider {
-  id: string;
-  name: string;
-  baseUrl: string;
-}
+
+/** hafas-rest-api v6 instances: same responses and the same 9-digit Berlin stop ids */
+export type TransitProvider = Provider;
 const TRANSIT_PROVIDERS: TransitProvider[] = [
   { id: 'vbb', name: 'VBB', baseUrl: 'https://v6.vbb.transport.rest' },
   { id: 'bvg', name: 'BVG', baseUrl: 'https://v6.bvg.transport.rest' },
 ];
-/** A provider that times out or errors is skipped for this long. */
-const PROVIDER_COOLDOWN_MS = 5 * 60 * 1000;
-const providerDownUntil: Record<string, number> = {};
-let lastTransitProvider: TransitProvider | null = null;
 
-/** Failures that mean "the service is unhealthy", not "your request was wrong". */
-const isOutageStatus = (status: number) => status === 429 || status >= 500;
+/** OSRM HTTP API instances (car routes) */
+export type RoutingProvider = Provider;
+const ROUTING_PROVIDERS: RoutingProvider[] = [
+  { id: 'osrm-demo', name: 'OSRM', baseUrl: 'https://router.project-osrm.org' },
+  { id: 'fossgis', name: 'FOSSGIS OSRM', baseUrl: 'https://routing.openstreetmap.de/routed-car' },
+];
 
-// Route global address/autocomplete requests to the Photon OSM API
-const PHOTON_BASE_URL = 'https://photon.komoot.io/api';
+/** Photon instances (search and reverse geocoding). The transit API's /locations is the search fallback. */
+export type GeocodingProvider = Provider;
+const GEOCODING_PROVIDERS: GeocodingProvider[] = [
+  { id: 'photon', name: 'Photon', baseUrl: 'https://photon.komoot.io' },
+];
 
-/**
- * Identifies the app to public APIs. Photon rejects Android's default client
- * ("okhttp/x.y") with HTTP 403, and fair-use policies ask for an app name.
- */
-const USER_AGENT = 'Naptrip/1.0.0 (Android)';
+// transport.rest allows 100 req/min (burst 200); stay well below
+const transitPool = new ProviderPool('transit', TRANSIT_PROVIDERS, { maxPerMinute: 60 });
+const routingPool = new ProviderPool('routing', ROUTING_PROVIDERS, { maxPerMinute: 30 });
+const geocodingPool = new ProviderPool('geocoding', GEOCODING_PROVIDERS, { maxPerMinute: 60, failureThreshold: 3 });
 
-/**
- * Standard fetch wrapper with custom timeout abort controller to prevent infinite loading spinners.
- */
-const fetchWithTimeout = async (url: string, options: RequestInit = {}, timeoutMs = 8000): Promise<Response> => {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      ...options,
-      headers: { 'User-Agent': USER_AGENT, ...(options.headers as Record<string, string> | undefined) },
-      signal: controller.signal as any,
-    });
-    clearTimeout(id);
-    return response;
-  } catch (error: any) {
-    clearTimeout(id);
-    if (error.name === 'AbortError') {
-      throw new Error('Network request timed out');
-    }
-    throw error;
-  }
+const MIN = 60 * 1000;
+const HOUR = 60 * MIN;
+/** Cache lifetimes per endpoint (task 4.2) */
+const TTL = {
+  stopIdByName: { ttlMs: 24 * HOUR, persist: true, staleIfErrorMs: 30 * 24 * HOUR },
+  arrivals: { ttlMs: 30 * 1000 },
+  departures: { ttlMs: 30 * 1000 },
+  tripStops: { ttlMs: 20 * 1000 },
+  tripPolyline: { ttlMs: 6 * HOUR, staleIfErrorMs: 12 * HOUR },
+  nearbyStops: { ttlMs: 2 * MIN, staleIfErrorMs: 30 * MIN },
+  search: { ttlMs: 10 * MIN, staleIfErrorMs: HOUR },
+  carRoute: { ttlMs: 15 * MIN, staleIfErrorMs: 2 * HOUR },
+  reverse: { ttlMs: HOUR, persist: true, staleIfErrorMs: 30 * 24 * HOUR },
 };
 
-/**
- * GETs a transit API path (e.g. "/stops/900100003/arrivals?duration=60") from the
- * first healthy provider, falling back to the next one on timeouts, network errors,
- * 5xx/429, or a 4xx (an id from one provider may be unknown to another).
- * Providers that look down are skipped for PROVIDER_COOLDOWN_MS.
- */
-async function transitGet(path: string): Promise<any> {
-  const now = Date.now();
-  const healthy = TRANSIT_PROVIDERS.filter((p) => (providerDownUntil[p.id] ?? 0) <= now);
-  // If every provider is cooling down, try them all anyway rather than fail outright
-  const candidates = healthy.length > 0 ? healthy : TRANSIT_PROVIDERS;
+/** GET a transit API path from the first healthy provider. */
+function transitGet(path: string): Promise<any> {
+  return transitPool.run((p) => getJson(`${p.baseUrl}${path}`, p.name));
+}
 
-  let lastError: unknown = null;
-  for (const provider of candidates) {
-    try {
-      const response = await fetchWithTimeout(`${provider.baseUrl}${path}`);
-      if (response.ok) {
-        const data = await response.json();
-        delete providerDownUntil[provider.id];
-        lastTransitProvider = provider;
-        return data;
-      }
-      if (isOutageStatus(response.status)) {
-        providerDownUntil[provider.id] = Date.now() + PROVIDER_COOLDOWN_MS;
-      }
-      lastError = new Error(`${provider.name} HTTP ${response.status}`);
-    } catch (error) {
-      // Timeout or network failure: the provider is unreachable right now
-      providerDownUntil[provider.id] = Date.now() + PROVIDER_COOLDOWN_MS;
-      lastError = error;
-      console.warn(`[dbApi] ${provider.name} unavailable, trying next provider:`, error);
-    }
+/** Time of the last successful transit response (epoch ms), for "live data N min ago" */
+let lastTransitSuccessAt: number | null = null;
+async function transitGetTracked(path: string): Promise<any> {
+  const data = await transitGet(path);
+  lastTransitSuccessAt = Date.now();
+  return data;
+}
+
+/**
+ * BVG sends some address names double-encoded ("TorstraÃŸe" for "Torstraße").
+ * Re-decode strings that look like UTF-8 bytes read as Latin-1.
+ */
+export function fixMojibake(text: string): string {
+  if (!/[ÃÂ]/.test(text)) return text;
+  const bytes: number[] = [];
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    // Map the Windows-1252 specials back to their byte values
+    const cp1252: Record<number, number> = { 0x0178: 0x9f, 0x0152: 0x8c, 0x0153: 0x9c, 0x0160: 0x8a, 0x0161: 0x9a, 0x017d: 0x8e, 0x017e: 0x9e, 0x2013: 0x96, 0x2014: 0x97, 0x2018: 0x91, 0x2019: 0x92, 0x201c: 0x93, 0x201d: 0x94, 0x2026: 0x85, 0x20ac: 0x80 };
+    const b = code <= 0xff ? code : cp1252[code];
+    if (b === undefined) return text;
+    bytes.push(b);
   }
-  throw lastError ?? new Error('No transit provider available');
+  let out = '';
+  for (let i = 0; i < bytes.length; ) {
+    const b = bytes[i];
+    let cp: number;
+    let n: number;
+    if (b < 0x80) { cp = b; n = 1; }
+    else if (b >> 5 === 0x6) { cp = b & 0x1f; n = 2; }
+    else if (b >> 4 === 0xe) { cp = b & 0x0f; n = 3; }
+    else if (b >> 3 === 0x1e) { cp = b & 0x07; n = 4; }
+    else return text;
+    for (let k = 1; k < n; k++) {
+      const c = bytes[i + k];
+      if (c === undefined || c >> 6 !== 0x2) return text;
+      cp = (cp << 6) | (c & 0x3f);
+    }
+    out += String.fromCodePoint(cp);
+    i += n;
+  }
+  return out;
 }
 
 export const dbApi = {
   /** Name of the transit provider that answered most recently (e.g. "VBB", "BVG"). */
   getLastTransitProviderName(): string | null {
-    return lastTransitProvider?.name ?? null;
+    return transitPool.lastProvider?.name ?? null;
+  },
+
+  /** Epoch ms of the last successful transit response, or null */
+  getLastTransitSuccessAt(): number | null {
+    return lastTransitSuccessAt;
   },
 
   /**
@@ -182,13 +196,13 @@ export const dbApi = {
   async resolveHafasIdByName(name: string): Promise<string | null> {
     try {
       // Only stops: an address or POI match has no departures/arrivals
-      const data = await transitGet(
-        `/locations?query=${encodeURIComponent(name)}&results=1&stops=true&addresses=false&poi=false`
-      );
-      const locations: any[] = Array.isArray(data) ? data : Object.values(data);
-      if (locations.length > 0 && locations[0].id) {
-        return locations[0].id;
-      }
+      return await cached(`stopId:${name.trim().toLowerCase()}`, TTL.stopIdByName, async () => {
+        const data = await transitGet(
+          `/locations?query=${encodeURIComponent(name)}&results=1&stops=true&addresses=false&poi=false`
+        );
+        const locations: any[] = Array.isArray(data) ? data : Object.values(data);
+        return locations.length > 0 && locations[0].id ? String(locations[0].id) : null;
+      });
     } catch (error) {
       console.warn('Failed to resolve HAFAS ID by name:', error);
     }
@@ -203,17 +217,48 @@ export const dbApi = {
       locationBias = `&lat=${userCoords.latitude}&lon=${userCoords.longitude}`;
     }
 
+    const biasKey = userCoords ? `${roundCoord(userCoords.latitude, 2)},${roundCoord(userCoords.longitude, 2)}` : '';
+    const key = `search:${query.trim().toLowerCase()}:${biasKey}`;
     try {
-      // Fetch autocomplete results with location bias prioritized
-      const response = await fetchWithTimeout(`${PHOTON_BASE_URL}/?q=${encodeURIComponent(query)}&limit=8&lang=en${locationBias}`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      
-      const data = await response.json();
-      return dbApi.parseStations(data);
+      return await cached(key, TTL.search, async () => {
+        try {
+          const data = await geocodingPool.run((p) =>
+            getJson(`${p.baseUrl}/api/?q=${encodeURIComponent(query)}&limit=8&lang=en${locationBias}`, p.name)
+          );
+          return dbApi.parseStations(data);
+        } catch (photonError) {
+          // Fallback: the transit API's own search (stops, addresses, POIs; mainly Berlin/Brandenburg)
+          console.warn('[dbApi] Photon search failed, using transit search:', (photonError as Error)?.message);
+          const data = await transitGet(
+            `/locations?query=${encodeURIComponent(query)}&results=8&stops=true&addresses=true&poi=true`
+          );
+          return dbApi.parseTransitLocations(data);
+        }
+      });
     } catch (error) {
-      console.error('OSM/Photon search failed:', error);
+      console.warn('[dbApi] Search failed:', (error as Error)?.message ?? error);
       return [];
     }
+  },
+
+  /** Maps transit-API /locations results to DBStation (search fallback) */
+  parseTransitLocations(data: any): DBStation[] {
+    const list: any[] = Array.isArray(data) ? data : [];
+    return list
+      .map((item): DBStation | null => {
+        const loc = item.location ?? item;
+        if (typeof loc?.latitude !== 'number' || typeof loc?.longitude !== 'number') return null;
+        const isStop = item.type === 'stop' || item.type === 'station';
+        const name = fixMojibake(item.name ?? item.address ?? 'Unknown Location');
+        return {
+          id: isStop ? String(item.id) : `transit_${item.id ?? `${loc.latitude},${loc.longitude}`}`,
+          name,
+          location: { latitude: loc.latitude, longitude: loc.longitude },
+          category: isStop ? 'transit' : item.poi ? 'poi' : 'address',
+          subAddress: isStop ? 'Public transport stop' : fixMojibake(item.address ?? name),
+        };
+      })
+      .filter((s): s is DBStation => s !== null);
   },
 
   parseStations(data: any): DBStation[] {
@@ -297,8 +342,9 @@ export const dbApi = {
     const cleanId = dbApi.sanitizeStationId(stationId);
 
     try {
-      const data = await transitGet(`/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`);
-      return dbApi.parseArrivals(data);
+      return await cached(`arrivals:${cleanId}:${durationMinutes}`, TTL.arrivals, async () =>
+        dbApi.parseArrivals(await transitGetTracked(`/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`))
+      );
     } catch (error) {
       console.error(`Arrivals endpoint failed for station ${stationId}:`, error);
       return [];
@@ -330,7 +376,9 @@ export const dbApi = {
   async getTripStops(tripId: string): Promise<DBTripStop[]> {
     if (!tripId) return [];
     try {
-      const data = await transitGet(`/trips/${encodeURIComponent(tripId)}?stopovers=true`);
+      const data = await cached(`tripStops:${tripId}`, TTL.tripStops, () =>
+        transitGetTracked(`/trips/${encodeURIComponent(tripId)}?stopovers=true`)
+      );
 
       // VBB returns { trip: { stopovers: [...] } }
       const stopovers: any[] = data?.trip?.stopovers ?? data?.stopovers ?? [];
@@ -354,10 +402,61 @@ export const dbApi = {
     }
   },
 
+  /**
+   * Real track geometry of a transit trip (task 3.6), cut off at the destination stop.
+   * The API returns a GeoJSON FeatureCollection of Points; points that are stops carry
+   * the stop id in `properties.id`. Returns [] if unavailable.
+   */
+  async getTripPolyline(
+    tripId: string,
+    destination: { stopId?: string | null; latitude: number; longitude: number },
+  ): Promise<Array<{ latitude: number; longitude: number }>> {
+    if (!tripId) return [];
+    try {
+      const data = await cached(`tripPolyline:${tripId}`, TTL.tripPolyline, () =>
+        transitGet(`/trips/${encodeURIComponent(tripId)}?polyline=true&stopovers=false&remarks=false`)
+      );
+      const features: any[] = (data?.trip ?? data)?.polyline?.features ?? [];
+      const points: Array<{ latitude: number; longitude: number; stopId: string | null }> = features
+        .filter((f) => f?.geometry?.type === 'Point' && Array.isArray(f.geometry.coordinates))
+        .map((f) => ({
+          longitude: f.geometry.coordinates[0],
+          latitude: f.geometry.coordinates[1],
+          stopId: f.properties?.id ? dbApi.sanitizeStationId(String(f.properties.id)) : null,
+        }));
+      if (points.length < 2) return [];
+
+      // Cut at the destination stop (by id), else at the point nearest to it
+      const wanted = destination.stopId ? dbApi.sanitizeStationId(destination.stopId) : null;
+      // Last match: on circle lines the stop can appear twice, and the later one is the destination
+      let endIndex = -1;
+      if (wanted) for (let i = points.length - 1; i >= 0 && endIndex === -1; i--) if (points[i].stopId === wanted) endIndex = i;
+      if (endIndex === -1) {
+        let best = Infinity;
+        points.forEach((p, i) => {
+          const d = (p.latitude - destination.latitude) ** 2 + (p.longitude - destination.longitude) ** 2;
+          if (d < best) {
+            best = d;
+            endIndex = i;
+          }
+        });
+      }
+      return points.slice(0, endIndex + 1).map(({ latitude, longitude }) => ({ latitude, longitude }));
+    } catch (error) {
+      console.warn('[dbApi] getTripPolyline failed:', error);
+      return [];
+    }
+  },
+
   async getNearbyStops(latitude: number, longitude: number, distance = 1000, results = 15): Promise<DBNearbyStop[]> {
     try {
-      const data = await transitGet(
-        `/locations/nearby?latitude=${latitude}&longitude=${longitude}&distance=${distance}&results=${results}`
+      // Keyed on ~100 m cells, so small GPS movements reuse the result
+      const data = await cached(
+        `nearby:${roundCoord(latitude)},${roundCoord(longitude)}:${distance}:${results}`,
+        TTL.nearbyStops,
+        () => transitGet(
+          `/locations/nearby?latitude=${roundCoord(latitude)}&longitude=${roundCoord(longitude)}&distance=${distance}&results=${results}`
+        ),
       );
       const list = Array.isArray(data) ? data : [];
       return list
@@ -381,7 +480,9 @@ export const dbApi = {
     if (!stationId) return [];
     const cleanId = dbApi.sanitizeStationId(stationId);
     try {
-      const data = await transitGet(`/stops/${cleanId}/departures?duration=${durationMinutes}&results=${results}`);
+      const data = await cached(`departures:${cleanId}:${durationMinutes}:${results}`, TTL.departures, () =>
+        transitGetTracked(`/stops/${cleanId}/departures?duration=${durationMinutes}&results=${results}`)
+      );
       const departuresList = data.departures || data || [];
       if (!Array.isArray(departuresList)) return [];
 
@@ -409,19 +510,16 @@ export const dbApi = {
     endLat: number,
     endLon: number
   ): Promise<Array<{ latitude: number; longitude: number }>> {
+    const a = `${roundCoord(startLon)},${roundCoord(startLat)}`;
+    const b = `${roundCoord(endLon, 5)},${roundCoord(endLat, 5)}`;
     try {
-      const response = await fetchWithTimeout(
-        `https://router.project-osrm.org/route/v1/driving/${startLon},${startLat};${endLon},${endLat}?overview=full&geometries=geojson`
-      );
-      if (!response.ok) throw new Error(`OSRM status: ${response.status}`);
-      const data = await response.json();
-      const coords = data?.routes?.[0]?.geometry?.coordinates;
-      if (Array.isArray(coords)) {
-        return coords.map((c: any) => ({
-          latitude: c[1],
-          longitude: c[0],
-        }));
-      }
+      return await cached(`carRoute:${a};${b}`, TTL.carRoute, async () => {
+        const data = await routingPool.run((p) =>
+          getJson(`${p.baseUrl}/route/v1/driving/${a};${b}?overview=full&geometries=geojson`, p.name)
+        );
+        const coords = data?.routes?.[0]?.geometry?.coordinates;
+        return Array.isArray(coords) ? coords.map((c: any) => ({ latitude: c[1], longitude: c[0] })) : [];
+      });
     } catch (e) {
       console.warn('[dbApi] Failed to fetch OSRM driving route:', e);
     }
@@ -430,15 +528,15 @@ export const dbApi = {
 
   async reverseGeocode(latitude: number, longitude: number): Promise<DBStation | null> {
     try {
-      const response = await fetchWithTimeout(`${PHOTON_BASE_URL.replace('/api', '')}/reverse?lat=${latitude}&lon=${longitude}`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
-      const stations = dbApi.parseStations(data);
-      if (stations.length > 0) {
-        return stations[0];
-      }
+      const found = await cached(`reverse:${roundCoord(latitude, 4)},${roundCoord(longitude, 4)}`, TTL.reverse, async () => {
+        const data = await geocodingPool.run((p) =>
+          getJson(`${p.baseUrl}/reverse?lat=${latitude}&lon=${longitude}`, p.name)
+        );
+        return dbApi.parseStations(data)[0] ?? null;
+      });
+      if (found) return { ...found, location: { latitude, longitude } };
     } catch (error) {
-      console.error('OSM/Photon reverse geocoding failed:', error);
+      console.warn('[dbApi] Reverse geocoding failed:', (error as Error)?.message ?? error);
     }
     // Fallback: Return a generic "Dropped Pin" station if geocoding fails or is offline
     return {
