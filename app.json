@@ -15,9 +15,9 @@
           "fetch",
           "audio"
         ],
-        "NSLocationAlwaysAndWhenInUseUsageDescription": "WakeMeUp Commuter needs constant background access to your location to sound the alarm when you enter your target wakeup radius, even when your phone is locked or in your pocket.",
-        "NSLocationWhenInUseUsageDescription": "WakeMeUp Commuter needs your location to display your position along the railway route.",
-        "NSLocationAlwaysUsageDescription": "WakeMeUp Commuter needs background access to your location to wake you up when approaching your destination."
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Naptrip needs constant background access to your location to sound the alarm when you enter your target wakeup radius, even when your phone is locked or in your pocket.",
+        "NSLocationWhenInUseUsageDescription": "Naptrip needs your location to display your position along the railway route.",
+        "NSLocationAlwaysUsageDescription": "Naptrip needs background access to your location to wake you up when approaching your destination."
       }
     },
     "android": {
@@ -53,9 +53,9 @@
       [
         "expo-location",
         {
-          "locationAlwaysPermission": "Allow WakeMeUp Commuter to access your location in the background to wake you up when you approach your station.",
-          "locationWhenInUsePermission": "Allow WakeMeUp Commuter to access your location while using the app.",
-          "locationAlwaysAndWhenInUsePermission": "Allow WakeMeUp Commuter to access your location in the background to wake you up when you approach your station.",
+          "locationAlwaysPermission": "Allow Naptrip to access your location in the background to wake you up when you approach your station.",
+          "locationWhenInUsePermission": "Allow Naptrip to access your location while using the app.",
+          "locationAlwaysAndWhenInUsePermission": "Allow Naptrip to access your location in the background to wake you up when you approach your station.",
           "isAndroidBackgroundLocationEnabled": true
         }
       ],

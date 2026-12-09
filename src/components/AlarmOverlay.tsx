@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -7,16 +7,91 @@ import {
   Modal,
   Animated,
   Easing,
+  PanResponder,
+  LayoutChangeEvent,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useTheme } from '../theme/ThemeContext';
 
 interface AlarmOverlayProps {
   visible: boolean;
   destinationName: string;
   onDismiss: () => void;
-  onSnooze: () => void;
+  onSnooze: (minutes: number) => void;
 }
+
+const SNOOZE_CHOICES = [2, 5, 10];
+const KEEP_AWAKE_TAG = 'naptrip-alarm';
+const KNOB_SIZE = 60;
+const TRACK_PADDING = 4;
+
+/**
+ * Slide-to-dismiss control: a half-asleep tap can't turn the alarm off.
+ * Screen readers get an "activate" action instead of the drag.
+ */
+const SlideToDismiss: React.FC<{ label: string; onComplete: () => void; colors: any }> = ({
+  label,
+  onComplete,
+  colors,
+}) => {
+  const styles = getSlideStyles(colors);
+  const x = useRef(new Animated.Value(0)).current;
+  const [trackWidth, setTrackWidth] = useState(0);
+  const maxXRef = useRef(0);
+  maxXRef.current = Math.max(0, trackWidth - KNOB_SIZE - TRACK_PADDING * 2);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+
+  const pan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderMove: (_, g) => {
+        x.setValue(Math.min(Math.max(0, g.dx), maxXRef.current));
+      },
+      onPanResponderRelease: (_, g) => {
+        if (maxXRef.current > 0 && g.dx >= maxXRef.current * 0.85) {
+          Animated.timing(x, { toValue: maxXRef.current, duration: 120, useNativeDriver: true }).start(() => {
+            onCompleteRef.current();
+            x.setValue(0);
+          });
+        } else {
+          Animated.spring(x, { toValue: 0, useNativeDriver: true, bounciness: 8 }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(x, { toValue: 0, useNativeDriver: true }).start();
+      },
+    })
+  ).current;
+
+  const labelOpacity = x.interpolate({
+    inputRange: [0, 120],
+    outputRange: [1, 0],
+    extrapolate: 'clamp',
+  });
+
+  return (
+    <View
+      style={styles.track}
+      onLayout={(e: LayoutChangeEvent) => setTrackWidth(e.nativeEvent.layout.width)}
+      accessible
+      accessibilityRole="adjustable"
+      accessibilityLabel={label}
+      accessibilityHint="Slide right to turn off the alarm and end the trip"
+      accessibilityActions={[{ name: 'activate', label: 'Turn off alarm' }]}
+      onAccessibilityAction={(e) => {
+        if (e.nativeEvent.actionName === 'activate') onComplete();
+      }}
+    >
+      <Animated.Text style={[styles.label, { opacity: labelOpacity }]}>{label}  ›››</Animated.Text>
+      <Animated.View style={[styles.knob, { transform: [{ translateX: x }] }]} {...pan.panHandlers}>
+        <Ionicons name="checkmark" size={30} color={colors.background} />
+      </Animated.View>
+    </View>
+  );
+};
 
 export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
   visible,
@@ -32,6 +107,9 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
 
   useEffect(() => {
     if (visible) {
+      // Keep the display on while the alarm rings
+      activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
+
       // 1. Red warning flash animation
       Animated.loop(
         Animated.sequence([
@@ -65,6 +143,9 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
           }),
         ])
       ).start();
+      return () => {
+        deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+      };
     } else {
       flashAnim.setValue(0);
       pulseAnim.setValue(1);
@@ -85,65 +166,84 @@ export const AlarmOverlay: React.FC<AlarmOverlayProps> = ({
       transparent={false}
       visible={visible}
       statusBarTranslucent
+      onRequestClose={() => onSnooze(5)} // Android back button snoozes, never dismisses
     >
       <Animated.View style={[styles.container, { backgroundColor: flashBackgroundColor }]}>
-        
-        {/* Glow Top Accents */}
         <View style={styles.glowOrb} />
 
         <View style={styles.content}>
-          
           {/* Animated Alarm Icon */}
           <Animated.View style={[styles.iconContainer, { transform: [{ scale: pulseAnim }] }]}>
             <View style={styles.iconCircleOuter}>
               <View style={styles.iconCircleInner}>
-                <Ionicons name="alarm" size={70} color={colors.glowOrange} />
+                <Ionicons name="alarm" size={60} color={colors.glowOrange} />
               </View>
             </View>
           </Animated.View>
 
-          {/* Heading */}
-          <Text style={styles.title}>WAKE UP COMMUTER</Text>
-          <Text style={styles.subtitle}>You are approaching your destination station!</Text>
+          <Text style={styles.title} accessibilityRole="header">Wake up!</Text>
+          <Text style={styles.subtitle}>Your stop is coming up</Text>
 
-          {/* Destination Card */}
+          {/* Destination: the most important line on the screen */}
           <View style={styles.stationCard}>
-            <Ionicons name="train" size={24} color={colors.glowCyan} style={styles.stationIcon} />
-            <Text style={styles.stationName} numberOfLines={2}>
-              {destinationName || 'Your Destination'}
+            <Ionicons name="location" size={26} color={colors.glowCyan} style={styles.stationIcon} />
+            <Text style={styles.stationName} numberOfLines={3}>
+              {destinationName || 'Your destination'}
             </Text>
           </View>
 
-          {/* Action Buttons */}
-          <View style={styles.buttonContainer}>
-            
-            {/* Snooze Button */}
-            <TouchableOpacity 
-              style={styles.snoozeButton} 
-              onPress={onSnooze}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="alarm-outline" size={20} color={colors.textPrimary} style={styles.btnIcon} />
-              <Text style={styles.snoozeText}>SNOOZE (5 Min)</Text>
-            </TouchableOpacity>
-
-            {/* Dismiss Button */}
-            <TouchableOpacity 
-              style={styles.dismissButton} 
-              onPress={onDismiss}
-              activeOpacity={0.85}
-            >
-              <Ionicons name="checkbox-outline" size={22} color={colors.background} style={styles.btnIcon} />
-              <Text style={styles.dismissText}>DISMISS ALARM</Text>
-            </TouchableOpacity>
-            
+          {/* Snooze choices */}
+          <Text style={styles.snoozeLabel}>Snooze for</Text>
+          <View style={styles.snoozeRow}>
+            {SNOOZE_CHOICES.map((minutes) => (
+              <TouchableOpacity
+                key={minutes}
+                style={styles.snoozeButton}
+                onPress={() => onSnooze(minutes)}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel={`Snooze for ${minutes} minutes`}
+              >
+                <Text style={styles.snoozeText}>{minutes} min</Text>
+              </TouchableOpacity>
+            ))}
           </View>
-          
+
+          {/* Dismiss needs a deliberate slide */}
+          <SlideToDismiss label="Slide: I'm awake" onComplete={onDismiss} colors={colors} />
         </View>
       </Animated.View>
     </Modal>
   );
 };
+
+const getSlideStyles = (colors: any) => StyleSheet.create({
+  track: {
+    width: '100%',
+    height: KNOB_SIZE + TRACK_PADDING * 2,
+    borderRadius: (KNOB_SIZE + TRACK_PADDING * 2) / 2,
+    backgroundColor: 'rgba(102, 252, 241, 0.12)',
+    borderWidth: 1.5,
+    borderColor: colors.glowCyan,
+    justifyContent: 'center',
+    padding: TRACK_PADDING,
+  },
+  label: {
+    position: 'absolute',
+    alignSelf: 'center',
+    color: colors.glowCyan,
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  knob: {
+    width: KNOB_SIZE,
+    height: KNOB_SIZE,
+    borderRadius: KNOB_SIZE / 2,
+    backgroundColor: colors.glowCyan,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});
 
 const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   container: {
@@ -160,19 +260,18 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
     borderRadius: 150,
     backgroundColor: colors.glowOrange,
     opacity: 0.15,
-    filter: 'blur(50px)',
   },
   content: {
     alignItems: 'center',
     width: '100%',
   },
   iconContainer: {
-    marginBottom: 36,
+    marginBottom: 24,
   },
   iconCircleOuter: {
-    width: 160,
-    height: 160,
-    borderRadius: 80,
+    width: 132,
+    height: 132,
+    borderRadius: 66,
     backgroundColor: 'rgba(255, 61, 0, 0.1)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -180,9 +279,9 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
     borderColor: 'rgba(255, 61, 0, 0.25)',
   },
   iconCircleInner: {
-    width: 120,
-    height: 120,
-    borderRadius: 60,
+    width: 100,
+    height: 100,
+    borderRadius: 50,
     backgroundColor: 'rgba(255, 61, 0, 0.18)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -192,23 +291,17 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   },
   title: {
     color: colors.glowOrange,
-    fontSize: 32,
+    fontSize: 40,
     fontWeight: '900',
-    letterSpacing: 2,
     textAlign: 'center',
-    marginBottom: 8,
-    textShadowColor: 'rgba(255, 61, 0, 0.4)',
-    textShadowOffset: { width: 0, height: 4 },
-    textShadowRadius: 10,
+    marginBottom: 4,
   },
   subtitle: {
     color: colors.textSecondary,
-    fontSize: 15,
+    fontSize: 17,
     fontWeight: '500',
     textAlign: 'center',
-    lineHeight: 22,
-    paddingHorizontal: 20,
-    marginBottom: 40,
+    marginBottom: 24,
   },
   stationCard: {
     flexDirection: 'row',
@@ -218,26 +311,35 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
     borderColor: colors.glowCyan + '4D', // 30% opacity
     borderRadius: 20,
     paddingVertical: 20,
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
     width: '100%',
-    marginBottom: 50,
+    marginBottom: 28,
     ...glowShadow(colors.glowCyan),
   },
   stationIcon: {
-    marginRight: 16,
+    marginRight: 14,
   },
   stationName: {
     color: colors.textPrimary,
-    fontSize: 20,
-    fontWeight: '700',
+    fontSize: 28,
+    fontWeight: '800',
     flex: 1,
   },
-  buttonContainer: {
+  snoozeLabel: {
+    color: colors.textSecondary,
+    fontSize: 14,
+    fontWeight: '600',
+    alignSelf: 'flex-start',
+    marginBottom: 8,
+  },
+  snoozeRow: {
+    flexDirection: 'row',
+    gap: 10,
     width: '100%',
-    gap: 16,
+    marginBottom: 28,
   },
   snoozeButton: {
-    flexDirection: 'row',
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'rgba(255,255,255,0.08)',
@@ -248,25 +350,7 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   },
   snoozeText: {
     color: colors.textPrimary,
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '700',
-  },
-  dismissButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.glowCyan,
-    borderRadius: 16,
-    height: 60,
-    ...glowShadow(colors.glowCyan),
-  },
-  dismissText: {
-    color: colors.background,
-    fontSize: 18,
-    fontWeight: '900',
-    letterSpacing: 0.5,
-  },
-  btnIcon: {
-    marginRight: 8,
   },
 });

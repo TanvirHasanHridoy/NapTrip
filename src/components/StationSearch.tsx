@@ -234,7 +234,7 @@ const getStyles = (colors: any, glowShadow: any) => StyleSheet.create({
   },
   itemSubName: {
     color: colors.textSecondary,
-    fontSize: 11,
+    fontSize: 13,
     marginTop: 2,
   },
 });

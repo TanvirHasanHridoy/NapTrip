@@ -29,6 +29,10 @@ export interface DBTripStop {
   plannedArrival: string | null;
   /** Planned departure at this stop (ISO string), null for terminus */
   plannedDeparture: string | null;
+  /** Real-time arrival (ISO string) when the operator provides live data */
+  arrival: string | null;
+  /** Real-time departure (ISO string) when the operator provides live data */
+  departure: string | null;
   /** Stop sequence index from the HAFAS response */
   sequence: number;
   location?: {
@@ -60,10 +64,36 @@ export interface DBDeparture {
   platform: string | null;    // Platform / Track
 }
 
-// Route all transit requests to the fast and highly stable VBB HAFAS API
-const VBB_BASE_URL = 'https://v6.vbb.transport.rest';
+/**
+ * Transit providers, tried in order. Both are hafas-rest-api v6 instances with the
+ * same response format and the same 9-digit stop ids in Berlin (e.g. 900100003),
+ * so BVG is a drop-in fallback when VBB's upstream is down.
+ */
+interface TransitProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+}
+const TRANSIT_PROVIDERS: TransitProvider[] = [
+  { id: 'vbb', name: 'VBB', baseUrl: 'https://v6.vbb.transport.rest' },
+  { id: 'bvg', name: 'BVG', baseUrl: 'https://v6.bvg.transport.rest' },
+];
+/** A provider that times out or errors is skipped for this long. */
+const PROVIDER_COOLDOWN_MS = 5 * 60 * 1000;
+const providerDownUntil: Record<string, number> = {};
+let lastTransitProvider: TransitProvider | null = null;
+
+/** Failures that mean "the service is unhealthy", not "your request was wrong". */
+const isOutageStatus = (status: number) => status === 429 || status >= 500;
+
 // Route global address/autocomplete requests to the Photon OSM API
 const PHOTON_BASE_URL = 'https://photon.komoot.io/api';
+
+/**
+ * Identifies the app to public APIs. Photon rejects Android's default client
+ * ("okhttp/x.y") with HTTP 403, and fair-use policies ask for an app name.
+ */
+const USER_AGENT = 'Naptrip/1.0.0 (Android)';
 
 /**
  * Standard fetch wrapper with custom timeout abort controller to prevent infinite loading spinners.
@@ -74,6 +104,7 @@ const fetchWithTimeout = async (url: string, options: RequestInit = {}, timeoutM
   try {
     const response = await fetch(url, {
       ...options,
+      headers: { 'User-Agent': USER_AGENT, ...(options.headers as Record<string, string> | undefined) },
       signal: controller.signal as any,
     });
     clearTimeout(id);
@@ -87,7 +118,48 @@ const fetchWithTimeout = async (url: string, options: RequestInit = {}, timeoutM
   }
 };
 
+/**
+ * GETs a transit API path (e.g. "/stops/900100003/arrivals?duration=60") from the
+ * first healthy provider, falling back to the next one on timeouts, network errors,
+ * 5xx/429, or a 4xx (an id from one provider may be unknown to another).
+ * Providers that look down are skipped for PROVIDER_COOLDOWN_MS.
+ */
+async function transitGet(path: string): Promise<any> {
+  const now = Date.now();
+  const healthy = TRANSIT_PROVIDERS.filter((p) => (providerDownUntil[p.id] ?? 0) <= now);
+  // If every provider is cooling down, try them all anyway rather than fail outright
+  const candidates = healthy.length > 0 ? healthy : TRANSIT_PROVIDERS;
+
+  let lastError: unknown = null;
+  for (const provider of candidates) {
+    try {
+      const response = await fetchWithTimeout(`${provider.baseUrl}${path}`);
+      if (response.ok) {
+        const data = await response.json();
+        delete providerDownUntil[provider.id];
+        lastTransitProvider = provider;
+        return data;
+      }
+      if (isOutageStatus(response.status)) {
+        providerDownUntil[provider.id] = Date.now() + PROVIDER_COOLDOWN_MS;
+      }
+      lastError = new Error(`${provider.name} HTTP ${response.status}`);
+    } catch (error) {
+      // Timeout or network failure: the provider is unreachable right now
+      providerDownUntil[provider.id] = Date.now() + PROVIDER_COOLDOWN_MS;
+      lastError = error;
+      console.warn(`[dbApi] ${provider.name} unavailable, trying next provider:`, error);
+    }
+  }
+  throw lastError ?? new Error('No transit provider available');
+}
+
 export const dbApi = {
+  /** Name of the transit provider that answered most recently (e.g. "VBB", "BVG"). */
+  getLastTransitProviderName(): string | null {
+    return lastTransitProvider?.name ?? null;
+  },
+
   /**
    * Sanitizes a station ID, converting Deutschland-wide Halt Identifier (DHID) 
    * format (e.g. "de:11000:900003201::9") to a clean numeric HAFAS ID.
@@ -109,13 +181,13 @@ export const dbApi = {
    */
   async resolveHafasIdByName(name: string): Promise<string | null> {
     try {
-      const response = await fetchWithTimeout(`${VBB_BASE_URL}/locations?query=${encodeURIComponent(name)}&limit=1`);
-      if (response.ok) {
-        const data = await response.json();
-        const locations = Array.isArray(data) ? data : Object.values(data);
-        if (locations.length > 0 && locations[0].id) {
-          return locations[0].id;
-        }
+      // Only stops: an address or POI match has no departures/arrivals
+      const data = await transitGet(
+        `/locations?query=${encodeURIComponent(name)}&results=1&stops=true&addresses=false&poi=false`
+      );
+      const locations: any[] = Array.isArray(data) ? data : Object.values(data);
+      if (locations.length > 0 && locations[0].id) {
+        return locations[0].id;
       }
     } catch (error) {
       console.warn('Failed to resolve HAFAS ID by name:', error);
@@ -225,10 +297,7 @@ export const dbApi = {
     const cleanId = dbApi.sanitizeStationId(stationId);
 
     try {
-      const response = await fetchWithTimeout(`${VBB_BASE_URL}/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      
-      const data = await response.json();
+      const data = await transitGet(`/stops/${cleanId}/arrivals?duration=${durationMinutes}&results=15`);
       return dbApi.parseArrivals(data);
     } catch (error) {
       console.error(`Arrivals endpoint failed for station ${stationId}:`, error);
@@ -261,9 +330,7 @@ export const dbApi = {
   async getTripStops(tripId: string): Promise<DBTripStop[]> {
     if (!tripId) return [];
     try {
-      const response = await fetchWithTimeout(`${VBB_BASE_URL}/trips/${encodeURIComponent(tripId)}?stopovers=true`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
+      const data = await transitGet(`/trips/${encodeURIComponent(tripId)}?stopovers=true`);
 
       // VBB returns { trip: { stopovers: [...] } }
       const stopovers: any[] = data?.trip?.stopovers ?? data?.stopovers ?? [];
@@ -274,6 +341,8 @@ export const dbApi = {
         name: s.stop?.name ?? s.station?.name ?? 'Unknown',
         plannedArrival: s.plannedArrival ?? null,
         plannedDeparture: s.plannedDeparture ?? null,
+        arrival: s.arrival ?? null,
+        departure: s.departure ?? null,
         sequence: idx,
         location: s.stop?.location
           ? { latitude: s.stop.location.latitude, longitude: s.stop.location.longitude }
@@ -287,11 +356,9 @@ export const dbApi = {
 
   async getNearbyStops(latitude: number, longitude: number, distance = 1000, results = 15): Promise<DBNearbyStop[]> {
     try {
-      const response = await fetchWithTimeout(
-        `${VBB_BASE_URL}/locations/nearby?latitude=${latitude}&longitude=${longitude}&distance=${distance}&results=${results}`
+      const data = await transitGet(
+        `/locations/nearby?latitude=${latitude}&longitude=${longitude}&distance=${distance}&results=${results}`
       );
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
       const list = Array.isArray(data) ? data : [];
       return list
         .filter((item: any) => item.type === 'stop' || item.type === 'station')
@@ -314,9 +381,7 @@ export const dbApi = {
     if (!stationId) return [];
     const cleanId = dbApi.sanitizeStationId(stationId);
     try {
-      const response = await fetchWithTimeout(`${VBB_BASE_URL}/stops/${cleanId}/departures?duration=${durationMinutes}&results=${results}`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
+      const data = await transitGet(`/stops/${cleanId}/departures?duration=${durationMinutes}&results=${results}`);
       const departuresList = data.departures || data || [];
       if (!Array.isArray(departuresList)) return [];
 

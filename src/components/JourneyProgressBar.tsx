@@ -72,13 +72,13 @@ const getStyles = (colors: any) => StyleSheet.create({
   },
   label: {
     color: colors.textSecondary,
-    fontSize: 10,
+    fontSize: 13,
     fontWeight: '600',
     letterSpacing: 0.4,
     textTransform: 'uppercase',
   },
   percent: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '900',
     letterSpacing: 0.5,
   },

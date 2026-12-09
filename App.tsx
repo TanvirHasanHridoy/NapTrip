@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import {
+  PanResponder,
   StyleSheet,
   Text,
   View,
@@ -27,6 +28,21 @@ import { AlarmOverlay } from './src/components/AlarmOverlay';
 import { SettingsModal } from './src/components/SettingsModal';
 import { JourneyProgressBar } from './src/components/JourneyProgressBar';
 import { OnboardingModal } from './src/components/OnboardingModal';
+import { ReadinessSheet } from './src/components/ReadinessSheet';
+import { SleepScreen } from './src/components/SleepScreen';
+import Slider from '@react-native-community/slider';
+import { alarmNotification } from './src/services/alarmNotification';
+
+const RADIUS_STORAGE_KEY = 'naptrip_wake_radius';
+const RADIUS_MIN = 300;
+const RADIUS_MAX = 10000;
+/** Typical speeds used for the "≈ N min before arrival" hint (m/s) */
+const TYPICAL_SPEED_TRANSIT_MPS = 11; // ~40 km/h average incl. stops
+const TYPICAL_SPEED_ROAD_MPS = 14;    // ~50 km/h
+
+function formatRadius(meters: number): string {
+  return meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${Math.round(meters)} m`;
+}
 
 function MainApp() {
   const { colors, isDark, glassmorphism, glowShadow } = useTheme();
@@ -41,6 +57,24 @@ function MainApp() {
   const [upcomingArrivals, setUpcomingArrivals] = useState<DBArrival[]>([]);
   const [loadingArrivals, setLoadingArrivals] = useState(false);
   const [selectedArrival, setSelectedArrival] = useState<DBArrival | null>(null);
+  /** VBB stop id resolved for the selected destination (Photon ids don't work with VBB) */
+  const [resolvedStopId, setResolvedStopId] = useState<string | null>(null);
+  /** Pre-trip readiness checklist */
+  const [showReadiness, setShowReadiness] = useState(false);
+  /** Dimmed full-screen "sleep screen" during a trip */
+  const [showSleepScreen, setShowSleepScreen] = useState(false);
+
+  /** Bottom panel collapsed to a one-line summary so the map is visible */
+  const [sheetCollapsed, setSheetCollapsed] = useState(false);
+  const sheetPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 8 && Math.abs(g.dy) > Math.abs(g.dx),
+      onPanResponderRelease: (_, g) => {
+        if (g.dy > 30) setSheetCollapsed(true);
+        else if (g.dy < -30) setSheetCollapsed(false);
+      },
+    })
+  ).current;
 
   // Interactive map pin-drop and POI click states
   const [tempMapPin, setTempMapPin] = useState<DBStation | null>(null);
@@ -56,10 +90,33 @@ function MainApp() {
 
   // Map reference and smooth re-center handler
   const mapRef = useRef<MapView | null>(null);
+  /** Latest location without re-running effects that read it */
+  const currentLocationRef = useRef<Location.LocationObject | null>(null);
+  currentLocationRef.current = currentLocation;
+  /** The map auto-centres on the user only once; after that the user is free to pan */
+  const hasCenteredOnUser = useRef(false);
   // Suppress the map onPress that fires alongside onPoiClick / onLongPress on Android
   const suppressNextMapPress = useRef(false);
 
+  /** Frames both the user and the destination (used while a trip runs). */
+  const fitTripOnMap = () => {
+    const dest = AlarmEngine.getState().destination;
+    const here = AlarmEngine.getState().currentCoords ?? currentLocationRef.current?.coords;
+    if (!mapRef.current || !dest) return;
+    const points = here
+      ? [{ latitude: here.latitude, longitude: here.longitude }, dest.location]
+      : [dest.location];
+    mapRef.current.fitToCoordinates(points, {
+      edgePadding: { top: 120, right: 60, bottom: 360, left: 60 },
+      animated: true,
+    });
+  };
+
   const handleRecenter = () => {
+    if (AlarmEngine.getState().isTripRunning) {
+      fitTripOnMap();
+      return;
+    }
     if (currentLocation && mapRef.current) {
       mapRef.current.animateToRegion({
         latitude: currentLocation.coords.latitude,
@@ -79,6 +136,23 @@ function MainApp() {
   // Settings and Modals
   const [showSettings, setShowSettings] = useState(false);
   const [wakeUpRadius, setWakeUpRadius] = useState(2000); // in meters
+
+  // Remember the last wake-up radius between launches (task 2.3)
+  useEffect(() => {
+    AsyncStorage.getItem(RADIUS_STORAGE_KEY)
+      .then((raw) => {
+        const saved = raw ? Number(raw) : NaN;
+        if (Number.isFinite(saved) && saved >= RADIUS_MIN && saved <= RADIUS_MAX) setWakeUpRadius(saved);
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveWakeUpRadius = (meters: number) => {
+    setWakeUpRadius(meters);
+    AsyncStorage.setItem(RADIUS_STORAGE_KEY, String(meters)).catch((e) =>
+      console.warn('Failed to save wake-up radius:', e)
+    );
+  };
   const [lineFilter, setLineFilter] = useState('');
 
   // Recent Destinations
@@ -250,7 +324,9 @@ function MainApp() {
 
         <View style={{ alignItems: 'flex-end' }}>
           <Text style={styles.depCountdown}>{timeDisplay}</Text>
-          {dep.delay && dep.delay > 0 ? (
+          {dep.delay === null ? (
+            <Text style={styles.depPlatform}>Scheduled</Text>
+          ) : dep.delay > 0 ? (
             <Text style={styles.depDelayText}>+{Math.round(dep.delay / 60)}m delay</Text>
           ) : (
             <Text style={styles.depOnTime}>On Time</Text>
@@ -278,7 +354,22 @@ function MainApp() {
     const unsubscribe = AlarmEngine.subscribe((state) => {
       setTripState(state);
     });
-    return unsubscribe;
+
+    // Restore a trip that was running before the app process was killed,
+    // and re-sync the OS background location task with it.
+    AlarmEngine.resumeAfterLaunch().catch((e) =>
+      console.warn('[App] Failed to resume persisted trip:', e)
+    );
+
+    // Notification action buttons (Snooze) pressed while the app is open
+    const unsubscribeActions = alarmNotification.onForegroundAction((actionId) => {
+      AlarmEngine.handleNotificationAction(actionId);
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeActions();
+    };
   }, []);
 
   // 2. Fetch User location for initial map centering and updates (leak-free)
@@ -321,12 +412,57 @@ function MainApp() {
     };
   }, []);
 
+  // Expand the panel whenever there's something new to look at
+  useEffect(() => {
+    if (tempMapPin || resolvingMapPin || selectedStation) setSheetCollapsed(false);
+  }, [tempMapPin, resolvingMapPin, selectedStation]);
+
+  // The sleep screen only makes sense during a trip that isn't ringing
+  useEffect(() => {
+    if (!tripState.isTripRunning || tripState.isAlarmTriggered) setShowSleepScreen(false);
+  }, [tripState.isTripRunning, tripState.isAlarmTriggered]);
+
+  // Camera: centre on the user once, when the first GPS fix arrives
+  useEffect(() => {
+    if (!currentLocation || hasCenteredOnUser.current || !mapRef.current) return;
+    if (AlarmEngine.getState().isTripRunning || selectedStation) return;
+    hasCenteredOnUser.current = true;
+    mapRef.current.animateToRegion({
+      latitude: currentLocation.coords.latitude,
+      longitude: currentLocation.coords.longitude,
+      latitudeDelta: 0.04,
+      longitudeDelta: 0.04,
+    }, 800);
+  }, [currentLocation, selectedStation]);
+
+  // Camera: show a newly selected destination
+  useEffect(() => {
+    if (!selectedStation || !mapRef.current) return;
+    hasCenteredOnUser.current = true;
+    mapRef.current.animateToRegion({
+      latitude: selectedStation.location.latitude,
+      longitude: selectedStation.location.longitude,
+      latitudeDelta: 0.04,
+      longitudeDelta: 0.04,
+    }, 800);
+  }, [selectedStation]);
+
+  // Camera: frame user + destination when a trip starts (or is restored)
+  useEffect(() => {
+    if (!tripState.isTripRunning) return;
+    hasCenteredOnUser.current = true;
+    const t = setTimeout(fitTripOnMap, 300); // let the map lay out the new markers first
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tripState.isTripRunning, tripState.destination?.id]);
+
   // 3. Fetch live arrivals once a station is selected
   useEffect(() => {
     if (selectedStation) {
       setLoadingArrivals(true);
       setUpcomingArrivals([]);
       setSelectedArrival(null);
+      setResolvedStopId(null);
 
       const isTransitName = (name: string) => {
         const n = name.toLowerCase();
@@ -348,6 +484,7 @@ function MainApp() {
         dbApi.resolveHafasIdByName(selectedStation.name)
           .then((hafasId) => {
             if (hafasId) {
+              setResolvedStopId(hafasId);
               return dbApi.getStationArrivals(hafasId, 120);
             }
             return [];
@@ -384,6 +521,7 @@ function MainApp() {
         finalLine,
         arrivalTime,
         selectedArrival?.tripId, // Pass tripId for stop-sequence lookups
+        resolvedStopId,          // VBB stop id for live delay polling
       );
 
       // Save to recents after a successful trip start
@@ -539,6 +677,68 @@ function MainApp() {
     ) &&
     !tripState.isAlarmTriggered;
 
+  /** Ending a trip turns the alarm off, so confirm first (task 2.4). */
+  const confirmEndTrip = () => {
+    Alert.alert(
+      'End this trip?',
+      `Naptrip will stop watching your trip to ${tripState.destination?.name ?? 'your stop'} and won't wake you.`,
+      [
+        { text: 'Keep watching', style: 'cancel' },
+        { text: 'End trip', style: 'destructive', onPress: handleStopTrip },
+      ]
+    );
+  };
+
+  /** One-line panel shown when the sheet is collapsed (task 2.2). */
+  const renderCollapsedSheet = () => {
+    if (tripState.isTripRunning) {
+      return (
+        <View style={styles.collapsedRow}>
+          <TouchableOpacity
+            style={{ flex: 1 }}
+            onPress={() => setSheetCollapsed(false)}
+            accessibilityRole="button"
+            accessibilityLabel={`${distanceStatLabel}: ${distanceStatValue} to ${tripState.destination?.name}. Expand panel`}
+          >
+            <Text style={styles.collapsedHeadline}>{distanceStatValue}</Text>
+            <Text style={styles.collapsedSub} numberOfLines={1}>
+              {distanceStatLabel} · {tripState.destination?.name}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.collapsedIconBtn}
+            onPress={() => setShowSleepScreen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Open dim sleep screen"
+          >
+            <Ionicons name="moon" size={20} color={colors.glowCyan} />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.collapsedIconBtn, { borderColor: colors.glowOrange }]}
+            onPress={confirmEndTrip}
+            accessibilityRole="button"
+            accessibilityLabel="End trip"
+          >
+            <Ionicons name="power" size={20} color={colors.glowOrange} />
+          </TouchableOpacity>
+        </View>
+      );
+    }
+    return (
+      <TouchableOpacity
+        style={styles.collapsedRow}
+        onPress={() => setSheetCollapsed(false)}
+        accessibilityRole="button"
+        accessibilityLabel="Expand panel"
+      >
+        <Ionicons name="search" size={18} color={colors.glowCyan} style={{ marginRight: 10 }} />
+        <Text style={styles.collapsedSub}>
+          {selectedStation ? selectedStation.name : 'Where should we wake you?'}
+        </Text>
+      </TouchableOpacity>
+    );
+  };
+
   // Center coordinate calculation
   const mapCenter = tripState.isTripRunning && tripState.destination
     ? tripState.destination.location
@@ -557,17 +757,13 @@ function MainApp() {
         ref={mapRef}
         showsMyLocationButton={false}
         style={styles.map}
+        // Uncontrolled map: the camera is moved imperatively (see the effects
+        // above), so GPS updates no longer snap it back while the user pans.
         initialRegion={{
           latitude: mapCenter.latitude,
           longitude: mapCenter.longitude,
           latitudeDelta: 0.05,
           longitudeDelta: 0.05,
-        }}
-        region={{
-          latitude: mapCenter.latitude,
-          longitude: mapCenter.longitude,
-          latitudeDelta: 0.04,
-          longitudeDelta: 0.04,
         }}
         customMapStyle={isDark ? DARK_MAP_STYLE : undefined}
         showsUserLocation
@@ -793,6 +989,8 @@ function MainApp() {
           </View>
           <TouchableOpacity
             style={styles.settingsIcon}
+            accessibilityRole="button"
+            accessibilityLabel="Settings"
             onPress={() => setShowSettings(true)}
             activeOpacity={0.7}
           >
@@ -803,6 +1001,8 @@ function MainApp() {
         <View style={styles.floatingButtonContainer}>
           <TouchableOpacity
             style={styles.locateButton}
+            accessibilityRole="button"
+            accessibilityLabel={tripState.isTripRunning ? 'Show my trip on the map' : 'Centre map on my location'}
             onPress={handleRecenter}
             activeOpacity={0.85}
           >
@@ -820,12 +1020,28 @@ function MainApp() {
             : null,
         ]}>
 
-          {/* STATE 4: MAP PIN DROPPED - PREVIEW CARD */}
-          {(tempMapPin || resolvingMapPin) ? (
+          {/* Drag handle: swipe down to collapse to one line, up (or tap) to expand */}
+          <View {...sheetPan.panHandlers} style={styles.sheetHandleArea}>
+            <TouchableOpacity
+              onPress={() => setSheetCollapsed((c) => !c)}
+              style={styles.sheetHandleTouch}
+              accessibilityRole="button"
+              accessibilityLabel={sheetCollapsed ? 'Expand panel' : 'Collapse panel'}
+              hitSlop={{ top: 10, bottom: 10, left: 40, right: 40 }}
+            >
+              <View style={styles.sheetHandle} />
+            </TouchableOpacity>
+          </View>
+
+          {/* COLLAPSED: one-line summary (a dropped pin always shows in full) */}
+          {sheetCollapsed && !(tempMapPin || resolvingMapPin) ? renderCollapsedSheet()
+
+          /* STATE 4: MAP PIN DROPPED - PREVIEW CARD */
+          : (tempMapPin || resolvingMapPin) ? (
             <View style={styles.previewPanel}>
               <View style={styles.panelHeaderRow}>
                 <Text style={styles.selectionTitle}>Selected Location</Text>
-                <TouchableOpacity onPress={() => setTempMapPin(null)}>
+                <TouchableOpacity onPress={() => setTempMapPin(null)} accessibilityRole="button">
                   <Text style={styles.cancelText}>Dismiss</Text>
                 </TouchableOpacity>
               </View>
@@ -862,7 +1078,7 @@ function MainApp() {
                       onPress={() => setTempMapPin(null)}
                       activeOpacity={0.7}
                     >
-                      <Text style={styles.previewCancelBtnText}>CANCEL</Text>
+                      <Text style={styles.previewCancelBtnText}>Cancel</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
@@ -874,7 +1090,7 @@ function MainApp() {
                       activeOpacity={0.8}
                     >
                       <Ionicons name="checkmark-circle-outline" size={16} color={colors.background} style={{ marginRight: 6 }} />
-                      <Text style={styles.previewConfirmBtnText}>SET DESTINATION</Text>
+                      <Text style={styles.previewConfirmBtnText}>Set destination</Text>
                     </TouchableOpacity>
                   </View>
                 </View>
@@ -888,13 +1104,38 @@ function MainApp() {
 
               <View style={styles.activeHeader}>
                 <View style={styles.activeStatusDot} />
-                <Text style={styles.activeStatusText}>SLEEP MONITORING RUNNING</Text>
+                <Text style={styles.activeStatusText}>Watching your trip</Text>
               </View>
 
               <Text style={styles.destinationName}>{tripState.destination?.name}</Text>
 
+              {/* Headline: the one number that matters (stops → minutes → distance) */}
+              <View
+                style={styles.heroBlock}
+                accessible
+                accessibilityLabel={`${distanceStatLabel}: ${distanceStatValue}`}
+              >
+                <Text style={styles.heroValue}>{distanceStatValue}</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Ionicons name={distanceModeIcon} size={15} color={colors.textSecondary} style={{ marginRight: 6 }} />
+                  <Text style={styles.heroLabel}>{distanceStatLabel}</Text>
+                </View>
+              </View>
+
               {/* Journey Progress Bar */}
               <JourneyProgressBar progressPercent={journeyProgressPercent} />
+
+              {/* GPS lost banner (e.g. tunnels): tell the user what's covering for it */}
+              {tripState.isGpsSignalWeak && (
+                <View style={styles.gpsLostBanner} accessibilityRole="alert">
+                  <Ionicons name="cellular-outline" size={16} color={colors.glowOrange} style={{ marginRight: 8 }} />
+                  <Text style={styles.gpsLostText}>
+                    {tripState.arrivalSource !== 'none'
+                      ? 'GPS signal lost (tunnel?). Using the timetable backup.'
+                      : 'GPS signal lost. The alarm resumes when the signal returns.'}
+                  </Text>
+                </View>
+              )}
 
               {/* Walking hint when very close to stop */}
               {showWalkingHint && (
@@ -910,20 +1151,16 @@ function MainApp() {
 
               <View style={styles.statGrid}>
 
-                <View style={styles.statBox}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                    <Ionicons name={distanceModeIcon} size={14} color={colors.glowCyan} />
-                    <Ionicons name="navigate-outline" size={14} color={colors.glowCyan} />
+                {/* Without a selected train the arrival time is only a placeholder, so hide it */}
+                {tripState.arrivalSource !== 'none' && (
+                  <View style={styles.statBox}>
+                    <Ionicons name="time-outline" size={16} color={colors.glowGreen} />
+                    <Text style={styles.statLabel}>
+                      {tripState.arrivalSource === 'live' ? 'Arrives (live)' : 'Arrives (timetable)'}
+                    </Text>
+                    <Text style={styles.statVal}>{formatTime(tripState.actualArrivalTime)}</Text>
                   </View>
-                  <Text style={styles.statLabel}>{distanceStatLabel}</Text>
-                  <Text style={styles.statVal}>{distanceStatValue}</Text>
-                </View>
-
-                <View style={styles.statBox}>
-                  <Ionicons name="time-outline" size={16} color={colors.glowGreen} />
-                  <Text style={styles.statLabel}>Scheduled Arrival</Text>
-                  <Text style={styles.statVal}>{formatTime(tripState.actualArrivalTime)}</Text>
-                </View>
+                )}
 
                 <View style={styles.statBox}>
                   <Ionicons name="speedometer-outline" size={16} color={colors.glowCyan} />
@@ -935,15 +1172,27 @@ function MainApp() {
 
               <View style={styles.delayStatusRow}>
                 <Ionicons
-                  name="alert-circle-outline"
+                  name={tripState.arrivalSource === 'live' ? 'radio-outline' : 'navigate-circle-outline'}
                   size={16}
-                  color={tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen}
+                  color={
+                    tripState.arrivalSource !== 'live'
+                      ? colors.textSecondary
+                      : tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen
+                  }
                 />
                 <Text style={[
                   styles.delayText,
-                  { color: tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen }
+                  {
+                    color: tripState.arrivalSource !== 'live'
+                      ? colors.textSecondary
+                      : tripState.delaySeconds > 0 ? colors.glowOrange : colors.glowGreen,
+                  },
                 ]}>
-                  Live: {formatDelay(tripState.delaySeconds)}
+                  {tripState.arrivalSource === 'live'
+                    ? `Live${tripState.arrivalProvider ? ` from ${tripState.arrivalProvider}` : ''}: ${formatDelay(tripState.delaySeconds)}`
+                    : tripState.arrivalSource === 'schedule'
+                      ? 'Timetable only (no live data)'
+                      : 'GPS estimate (no train selected)'}
                 </Text>
                 {tripState.lineName ? (
                   <Text style={styles.lineTag}>Line: {tripState.lineName}</Text>
@@ -965,11 +1214,14 @@ function MainApp() {
                   contentContainerStyle={{ gap: 8, paddingVertical: 4 }}
                 >
                   {SLEEP_SOUND_OPTIONS.map((option) => {
-                    const isActive = tripState.activeSleepSound === option.id;
+                    const isActive = tripState.activeSleepSoundId === option.id;
                     return (
                       <TouchableOpacity
                         key={option.id}
                         style={[styles.sleepSoundChip, isActive && styles.sleepSoundChipActive]}
+                        accessibilityRole="button"
+                        accessibilityLabel={isActive ? `Stop ${option.label}` : `Play ${option.label}`}
+                        accessibilityState={{ selected: isActive }}
                         onPress={() => {
                           if (isActive) {
                             AlarmEngine.stopSleepSound(300);
@@ -979,7 +1231,7 @@ function MainApp() {
                         }}
                         activeOpacity={0.75}
                       >
-                        <Text style={styles.sleepSoundChipIcon}>{option.icon}</Text>
+                        <Text style={styles.sleepSoundChipIcon}>{option.emoji}</Text>
                         <Text style={[styles.sleepSoundChipText, isActive && styles.sleepSoundChipTextActive]}>
                           {option.label}
                         </Text>
@@ -992,24 +1244,39 @@ function MainApp() {
                 </ScrollView>
               </View>
 
-              {/* Share ETA + Abort row */}
+              {/* Sleep screen + Share ETA + End trip row */}
               <View style={styles.shareRow}>
+                <TouchableOpacity
+                  style={styles.shareBtn}
+                  onPress={() => setShowSleepScreen(true)}
+                  activeOpacity={0.75}
+                  accessibilityRole="button"
+                  accessibilityLabel="Open dim sleep screen"
+                >
+                  <Ionicons name="moon-outline" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.shareBtnText}>Sleep</Text>
+                </TouchableOpacity>
+
                 <TouchableOpacity
                   style={styles.shareBtn}
                   onPress={handleShareEta}
                   activeOpacity={0.75}
+                  accessibilityRole="button"
+                  accessibilityLabel="Share your arrival time"
                 >
                   <Ionicons name="share-social-outline" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
-                  <Text style={styles.shareBtnText}>SHARE ETA</Text>
+                  <Text style={styles.shareBtnText}>Share ETA</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
                   style={styles.abortBtn}
-                  onPress={handleStopTrip}
+                  onPress={confirmEndTrip}
                   activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="End trip"
                 >
                   <Ionicons name="power" size={18} color={colors.background} style={{ marginRight: 6 }} />
-                  <Text style={styles.abortBtnText}>ABORT</Text>
+                  <Text style={styles.abortBtnText}>End trip</Text>
                 </TouchableOpacity>
               </View>
 
@@ -1026,6 +1293,8 @@ function MainApp() {
                   {/* Favourite star toggle */}
                   <TouchableOpacity
                     onPress={() => toggleFavourite(selectedStation)}
+                    accessibilityRole="button"
+                    accessibilityLabel={isFavourite(selectedStation) ? 'Remove from favourites' : 'Add to favourites'}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                   >
                     <Ionicons
@@ -1042,13 +1311,33 @@ function MainApp() {
 
               <Text style={styles.selectedStationName}>{selectedStation.name}</Text>
 
-              {/* Radius Detail Tag */}
-              <View style={styles.radiusRow}>
-                <Ionicons name="expand" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
-                <Text style={styles.radiusDetails}>Radius Trigger: {(wakeUpRadius / 1000).toFixed(1)} km</Text>
-                <TouchableOpacity style={styles.radiusEditBtn} onPress={() => setShowSettings(true)}>
-                  <Text style={styles.radiusEditBtnText}>Edit</Text>
-                </TouchableOpacity>
+              {/* Wake-up distance: slider updates the circle on the map live (task 2.3) */}
+              <View style={styles.radiusBlock}>
+                <View style={styles.radiusRow}>
+                  <Ionicons name="expand" size={16} color={colors.glowCyan} style={{ marginRight: 6 }} />
+                  <Text style={styles.radiusDetails}>Wake me {formatRadius(wakeUpRadius)} before</Text>
+                </View>
+                <Slider
+                  style={{ width: '100%', height: 40 }}
+                  minimumValue={RADIUS_MIN}
+                  maximumValue={RADIUS_MAX}
+                  step={100}
+                  value={wakeUpRadius}
+                  onValueChange={setWakeUpRadius}
+                  onSlidingComplete={saveWakeUpRadius}
+                  minimumTrackTintColor={colors.glowCyan}
+                  maximumTrackTintColor={colors.muted}
+                  thumbTintColor={colors.glowCyan}
+                  accessibilityLabel="Wake-up distance"
+                  accessibilityValue={{ text: formatRadius(wakeUpRadius) }}
+                />
+                <Text style={styles.radiusHint}>
+                  ≈ {Math.max(1, Math.round(
+                    wakeUpRadius /
+                    (selectedStation.category === 'transit' ? TYPICAL_SPEED_TRANSIT_MPS : TYPICAL_SPEED_ROAD_MPS) /
+                    60
+                  ))} min before you arrive, at typical {selectedStation.category === 'transit' ? 'train' : 'road'} speed
+                </Text>
               </View>
 
               {/* Train List / Delayed Schedules for Station (Only shown for Transit Stops) */}
@@ -1084,7 +1373,9 @@ function MainApp() {
                             </View>
                             <View style={{ alignItems: 'flex-end' }}>
                               <Text style={styles.arrTime}>{formatTime(arr.plannedWhen)}</Text>
-                              {arr.delay ? (
+                              {arr.delay === null ? (
+                                <Text style={styles.arrProv}>Scheduled</Text>
+                              ) : arr.delay > 0 ? (
                                 <Text style={styles.arrDelay}>{formatDelay(arr.delay)}</Text>
                               ) : (
                                 <Text style={styles.arrOnTime}>On Time</Text>
@@ -1100,11 +1391,11 @@ function MainApp() {
 
               <TouchableOpacity
                 style={styles.startBtn}
-                onPress={handleStartTrip}
+                onPress={() => setShowReadiness(true)}
                 activeOpacity={0.8}
               >
                 <Ionicons name="bed" size={20} color={colors.background} style={{ marginRight: 8 }} />
-                <Text style={styles.startBtnText}>START SLEEP MODE</Text>
+                <Text style={styles.startBtnText}>Start sleep mode</Text>
               </TouchableOpacity>
 
             </View>
@@ -1114,8 +1405,8 @@ function MainApp() {
           : (
             <View style={styles.idlePanel}>
 
-              <Text style={styles.welcomeTitle}>Where are you sleeping to?</Text>
-              <Text style={styles.welcomeSubtitle}>We will alarm you louder than silent mode as you approach.</Text>
+              <Text style={styles.welcomeTitle}>Where should we wake you?</Text>
+              <Text style={styles.welcomeSubtitle}>We'll wake you before your stop, even on silent.</Text>
 
               {/* Tab Switcher */}
               <View style={styles.idleTabRow}>
@@ -1162,6 +1453,8 @@ function MainApp() {
                           <TouchableOpacity
                             key={dest.id}
                             style={styles.favouriteRow}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Favourite: ${dest.name}`}
                             onPress={() => setSelectedStation(dest)}
                             activeOpacity={0.75}
                           >
@@ -1173,6 +1466,8 @@ function MainApp() {
                             </Text>
                             <TouchableOpacity
                               onPress={() => toggleFavourite(dest)}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Remove ${dest.name} from favourites`}
                               hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }}
                             >
                               <Ionicons name="star" size={15} color="#FFD700" />
@@ -1207,6 +1502,8 @@ function MainApp() {
                             <TouchableOpacity
                               key={dest.id}
                               style={styles.recentChip}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Recent: ${dest.name}`}
                               onPress={() => setSelectedStation(dest)}
                               activeOpacity={0.75}
                             >
@@ -1315,7 +1612,26 @@ function MainApp() {
         visible={tripState.isAlarmTriggered}
         destinationName={tripState.destination?.name || ''}
         onDismiss={() => AlarmEngine.dismissAlarm()}
-        onSnooze={() => AlarmEngine.snoozeAlarm()}
+        onSnooze={(minutes) => AlarmEngine.snoozeAlarm(minutes)}
+      />
+
+      {/* Dim sleep screen during a trip */}
+      <SleepScreen
+        visible={showSleepScreen && tripState.isTripRunning && !tripState.isAlarmTriggered}
+        headline={distanceStatValue}
+        label={distanceStatLabel}
+        destinationName={tripState.destination?.name ?? ''}
+        onExit={() => setShowSleepScreen(false)}
+      />
+
+      {/* Pre-trip readiness checklist */}
+      <ReadinessSheet
+        visible={showReadiness}
+        onCancel={() => setShowReadiness(false)}
+        onConfirm={() => {
+          setShowReadiness(false);
+          handleStartTrip();
+        }}
       />
 
       {/* Global Configuration settings */}
@@ -1323,7 +1639,7 @@ function MainApp() {
         visible={showSettings}
         onClose={() => setShowSettings(false)}
         radius={wakeUpRadius}
-        onSaveRadius={setWakeUpRadius}
+        onSaveRadius={saveWakeUpRadius}
         lineFilter={lineFilter}
         onSaveLineFilter={setLineFilter}
       />
@@ -1459,7 +1775,7 @@ function getStyles(
     },
     brandSubtitle: {
       color: colors.textSecondary,
-      fontSize: 10,
+      fontSize: 13,
       fontWeight: '500',
       marginTop: 2,
     },
@@ -1482,6 +1798,49 @@ function getStyles(
       pointerEvents: 'auto',
       marginBottom: Platform.OS === 'ios' ? 10 : 0,
     },
+    // Collapsible sheet
+    sheetHandleArea: {
+      alignItems: 'center',
+      marginTop: -12,
+      marginBottom: 6,
+      paddingVertical: 6,
+    },
+    sheetHandleTouch: {
+      paddingVertical: 6,
+      paddingHorizontal: 24,
+    },
+    sheetHandle: {
+      width: 44,
+      height: 5,
+      borderRadius: 3,
+      backgroundColor: colors.muted,
+    },
+    collapsedRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      minHeight: 48,
+    },
+    collapsedHeadline: {
+      color: colors.glowCyan,
+      fontSize: 24,
+      fontWeight: '800',
+    },
+    collapsedSub: {
+      color: colors.textSecondary,
+      fontSize: 14,
+      fontWeight: '600',
+      flexShrink: 1,
+    },
+    collapsedIconBtn: {
+      width: 48,
+      height: 48,
+      borderRadius: 14,
+      borderWidth: 1,
+      borderColor: colors.glowCyan,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     // STATE 1 styles
     activePanel: {
       width: '100%',
@@ -1501,7 +1860,7 @@ function getStyles(
     },
     activeStatusText: {
       color: colors.glowGreen,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '800',
       letterSpacing: 0.8,
     },
@@ -1510,6 +1869,38 @@ function getStyles(
       fontSize: 22,
       fontWeight: '800',
       marginBottom: 10,
+    },
+    heroBlock: {
+      alignItems: 'flex-start',
+      marginBottom: 12,
+    },
+    heroValue: {
+      color: colors.glowCyan,
+      fontSize: 44,
+      fontWeight: '900',
+      lineHeight: 50,
+    },
+    heroLabel: {
+      color: colors.textSecondary,
+      fontSize: 14,
+      fontWeight: '600',
+    },
+    gpsLostBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: 'rgba(255, 61, 0, 0.08)',
+      borderWidth: 1,
+      borderColor: colors.glowOrange,
+      borderRadius: 12,
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      marginBottom: 14,
+    },
+    gpsLostText: {
+      color: colors.glowOrange,
+      fontSize: 13,
+      fontWeight: '600',
+      flex: 1,
     },
     walkingHintBanner: {
       flexDirection: 'row',
@@ -1525,7 +1916,7 @@ function getStyles(
     },
     walkingHintText: {
       color: colors.glowGreen,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '700',
       flex: 1,
     },
@@ -1544,7 +1935,7 @@ function getStyles(
     },
     statLabel: {
       color: colors.textSecondary,
-      fontSize: 9,
+      fontSize: 13,
       fontWeight: '500',
       marginTop: 5,
     },
@@ -1564,14 +1955,14 @@ function getStyles(
       marginBottom: 10,
     },
     delayText: {
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '700',
       marginLeft: 6,
       flex: 1,
     },
     lineTag: {
       color: colors.glowCyan,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '800',
       backgroundColor: 'rgba(102, 252, 241, 0.1)',
       paddingVertical: 2,
@@ -1589,7 +1980,7 @@ function getStyles(
     },
     sleepSoundTitle: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '700',
       letterSpacing: 0.5,
     },
@@ -1613,7 +2004,7 @@ function getStyles(
     },
     sleepSoundChipText: {
       color: colors.textPrimary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '600',
     },
     sleepSoundChipTextActive: {
@@ -1632,12 +2023,12 @@ function getStyles(
       borderColor: colors.glowCyan,
       borderRadius: 14,
       height: 50,
-      paddingHorizontal: 16,
+      paddingHorizontal: 12,
       backgroundColor: 'rgba(102, 252, 241, 0.06)',
     },
     shareBtnText: {
       color: colors.glowCyan,
-      fontSize: 12,
+      fontSize: 14,
       fontWeight: '800',
       letterSpacing: 0.5,
     },
@@ -1669,7 +2060,7 @@ function getStyles(
     },
     selectionTitle: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '700',
       letterSpacing: 0.5,
     },
@@ -1684,15 +2075,21 @@ function getStyles(
       fontWeight: '800',
       marginBottom: 10,
     },
+    radiusBlock: {
+      marginBottom: 14,
+    },
     radiusRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      marginBottom: 16,
     },
     radiusDetails: {
       color: colors.glowCyan,
-      fontSize: 13,
+      fontSize: 15,
       fontWeight: '700',
+    },
+    radiusHint: {
+      color: colors.textSecondary,
+      fontSize: 13,
     },
     radiusEditBtn: {
       marginLeft: 10,
@@ -1703,12 +2100,12 @@ function getStyles(
     },
     radiusEditBtnText: {
       color: colors.glowCyan,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '700',
     },
     listHeader: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '600',
       marginBottom: 8,
     },
@@ -1726,7 +2123,7 @@ function getStyles(
     },
     emptyArrivals: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       textAlign: 'center',
       padding: 20,
     },
@@ -1751,7 +2148,7 @@ function getStyles(
     },
     arrProv: {
       color: colors.textSecondary,
-      fontSize: 10,
+      fontSize: 13,
       marginTop: 2,
     },
     arrTime: {
@@ -1761,13 +2158,13 @@ function getStyles(
     },
     arrDelay: {
       color: colors.glowOrange,
-      fontSize: 10,
+      fontSize: 13,
       fontWeight: '600',
       marginTop: 2,
     },
     arrOnTime: {
       color: colors.glowGreen,
-      fontSize: 10,
+      fontSize: 13,
       fontWeight: '600',
       marginTop: 2,
     },
@@ -1798,7 +2195,7 @@ function getStyles(
     },
     welcomeSubtitle: {
       color: colors.textSecondary,
-      fontSize: 11,
+      fontSize: 13,
       lineHeight: 16,
       marginBottom: 10,
     },
@@ -1823,7 +2220,7 @@ function getStyles(
     },
     idleTabText: {
       color: colors.glowCyan,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '700',
     },
     idleTabTextActive: {
@@ -1862,21 +2259,21 @@ function getStyles(
     },
     depLineText: {
       color: colors.glowCyan,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '800',
     },
     depDirection: {
       color: colors.textPrimary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '600',
     },
     depPlatform: {
       color: colors.textSecondary,
-      fontSize: 10,
+      fontSize: 13,
     },
     depScheduledTime: {
       color: colors.textSecondary,
-      fontSize: 10,
+      fontSize: 13,
     },
     depCountdown: {
       color: colors.glowCyan,
@@ -1885,13 +2282,13 @@ function getStyles(
     },
     depDelayText: {
       color: colors.glowOrange,
-      fontSize: 9,
+      fontSize: 13,
       fontWeight: '600',
       marginTop: 2,
     },
     depOnTime: {
       color: colors.glowGreen,
-      fontSize: 9,
+      fontSize: 13,
       fontWeight: '600',
       marginTop: 2,
     },
@@ -1911,7 +2308,7 @@ function getStyles(
     },
     nearbyStopChipText: {
       color: colors.glowCyan,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '600',
       flexShrink: 1,
     },
@@ -1920,7 +2317,7 @@ function getStyles(
     },
     nearbyStopDistance: {
       color: colors.textSecondary,
-      fontSize: 9,
+      fontSize: 13,
     },
     refreshBtn: {
       flexDirection: 'row',
@@ -1933,7 +2330,7 @@ function getStyles(
     },
     refreshBtnText: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '600',
     },
     quickSettingsRow: {
@@ -1954,7 +2351,7 @@ function getStyles(
     },
     quickConfigText: {
       color: colors.textPrimary,
-      fontSize: 11,
+      fontSize: 13,
       fontWeight: '600',
     },
     // Recent Destinations styles
@@ -1968,7 +2365,7 @@ function getStyles(
     },
     recentsLabel: {
       color: colors.textSecondary,
-      fontSize: 10,
+      fontSize: 13,
       fontWeight: '700',
       letterSpacing: 1,
     },
@@ -1988,7 +2385,7 @@ function getStyles(
     },
     recentChipText: {
       color: colors.textPrimary,
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: '600',
       flexShrink: 1,
     },
@@ -2043,7 +2440,7 @@ function getStyles(
     },
     previewSubAddress: {
       color: colors.textSecondary,
-      fontSize: 12,
+      fontSize: 13,
       lineHeight: 18,
       marginBottom: 20,
       paddingLeft: 28,

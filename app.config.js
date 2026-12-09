@@ -15,11 +15,11 @@ export default ({ config }) => ({
     infoPlist: {
       UIBackgroundModes: ["location", "fetch", "audio"],
       NSLocationAlwaysAndWhenInUseUsageDescription:
-        "WakeMeUp Commuter needs constant background access to your location to sound the alarm when you enter your target wakeup radius, even when your phone is locked or in your pocket.",
+        "Naptrip uses your location in the background to wake you before your stop, even when your phone is locked or in your pocket.",
       NSLocationWhenInUseUsageDescription:
-        "WakeMeUp Commuter needs your location to display your position along the railway route.",
+        "Naptrip uses your location to show where you are on the way to your stop.",
       NSLocationAlwaysUsageDescription:
-        "WakeMeUp Commuter needs background access to your location to wake you up when approaching your destination.",
+        "Naptrip uses your location in the background to wake you before your stop.",
     },
   },
   android: {
@@ -45,12 +45,15 @@ export default ({ config }) => ({
       "USE_FULL_SCREEN_INTENT",
       "VIBRATE",
       "WAKE_LOCK",
-      "android.permission.ACCESS_COARSE_LOCATION",
-      "android.permission.ACCESS_FINE_LOCATION",
-      "android.permission.ACCESS_BACKGROUND_LOCATION",
-      "android.permission.FOREGROUND_SERVICE",
-      "android.permission.FOREGROUND_SERVICE_LOCATION",
+      "POST_NOTIFICATIONS",
+      // Exact alarms for snooze and arrival backups (Android 12+)
+      "SCHEDULE_EXACT_ALARM",
+      // Lets the readiness check ask to exempt Naptrip from battery optimisation
+      "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     ],
+    // expo-brightness declares WRITE_SETTINGS, but Naptrip only dims its own
+    // window, which needs no permission. Play treats WRITE_SETTINGS as sensitive.
+    blockedPermissions: ["android.permission.WRITE_SETTINGS"],
   },
   web: {
     favicon: "./assets/favicon.png",
@@ -59,12 +62,10 @@ export default ({ config }) => ({
     [
       "expo-location",
       {
-        locationAlwaysPermission:
-          "Allow WakeMeUp Commuter to access your location in the background to wake you up when you approach your station.",
         locationWhenInUsePermission:
-          "Allow WakeMeUp Commuter to access your location while using the app.",
+          "Allow Naptrip to use your location to show where you are on the way to your stop.",
         locationAlwaysAndWhenInUsePermission:
-          "Allow WakeMeUp Commuter to access your location in the background to wake you up when you approach your station.",
+          "Allow Naptrip to use your location in the background so it can wake you before your stop.",
         isAndroidBackgroundLocationEnabled: true,
       },
     ],
@@ -77,6 +78,7 @@ export default ({ config }) => ({
     ],
     "expo-asset",
     "expo-font",
+    "./plugins/withAlarmActivity",
   ],
   extra: {
     eas: {

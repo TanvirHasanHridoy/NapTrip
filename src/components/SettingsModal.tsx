@@ -377,7 +377,7 @@ const getStyles = (colors: any, isDark: boolean, glowShadow: any) => StyleSheet.
   },
   sectionDesc: {
     color: colors.textSecondary,
-    fontSize: 12,
+    fontSize: 13,
     lineHeight: 18,
     marginBottom: 12,
   },
